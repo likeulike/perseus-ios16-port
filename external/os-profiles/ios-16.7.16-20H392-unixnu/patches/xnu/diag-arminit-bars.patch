@@ -1,0 +1,89 @@
+diff --git a/osfmk/arm/arm_init.c b/osfmk/arm/arm_init.c
+index b87eef7..232120f 100644
+--- a/osfmk/arm/arm_init.c
++++ b/osfmk/arm/arm_init.c
+@@ -334,6 +334,15 @@ arm_setup_pre_sign(void)
+  *		Function:		Runs on the boot CPU, once, on entry from iBoot.
+  */
+ 
++static void
++diag_bar_pa(uint32_t offset, uint32_t argb)
++{
++	volatile uint32_t *fb = (volatile uint32_t *)(uintptr_t)(0x9d400000ULL + offset);
++	for (uint32_t i = 0; i < 0x6000; i++) fb[i] = argb;
++	__builtin_arm_dsb(DSB_SY);
++}
++
++
+ __startup_func
+ void
+ arm_init(
+@@ -346,6 +355,7 @@ arm_init(
+ 	DTEntry chosen = NULL;
+ 	unsigned int dt_entry_size = 0;
+ 
++	diag_bar_pa(0x820000, 0xffff8000); /* BAR 2 ORANGE */
+ 	arm_setup_pre_sign();
+ 
+ 	arm_slide_rebase_and_sign_image();
+@@ -362,6 +372,7 @@ arm_init(
+ #endif /* defined(HAS_APPLE_PAC) */
+ 
+ 	PE_init_platform(FALSE, args); /* Get platform expert set up */
++	diag_bar_pa(0x840000, 0xffffff00); /* BAR 3 YELLOW */
+ 
+ #if __arm64__
+ 	configure_timer_apple_regs();
+@@ -433,6 +444,7 @@ arm_init(
+ #endif
+ 
+ 	ml_parse_cpu_topology();
++	diag_bar_pa(0x860000, 0xff00ff00); /* BAR 4 GREEN */
+ 
+ 
+ 	master_cpu = ml_get_boot_cpu_number();
+@@ -523,7 +535,9 @@ arm_init(
+ 	__builtin_arm_wsr("pan", 1);
+ #endif  /* __ARM_PAN_AVAILABLE__ */
+ 
++	diag_bar_pa(0x880000, 0xff00ffff); /* BAR 5 CYAN */
+ 	arm_vm_init(xmaxmem, args);
++	{ extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t); vm_offset_t fbk = ml_io_map(0x9d400000ULL, 0x1000000); if (fbk) { volatile uint32_t *fb = (volatile uint32_t *)(fbk + 0x8a0000); for (uint32_t i = 0; i < 0x6000; i++) fb[i] = 0xff0080ff; __builtin_arm_dsb(DSB_SY); } }
+ 
+ 	if (debug_boot_arg) {
+ 		patch_low_glo();
+diff --git a/osfmk/arm64/start.s b/osfmk/arm64/start.s
+index 6bfc3cd..fd95150 100644
+--- a/osfmk/arm64/start.s
++++ b/osfmk/arm64/start.s
+@@ -615,6 +615,12 @@ Lkernelcache_base_found:
+ 	lsr		x5,  x24, #(ARM_TT_L2_SHIFT)
+ 	create_bootstrap_mapping x14, x15, x5, x3, x2, x9, x10, x11, x12, x13
+ 
++	/* DIAG: map 0x9d400000 (16MB) V=P in TTBR0 */
++	movz	x0, #0x9d40, lsl #16
++	mov	x4, x0
++	mov	x5, #8
++	create_bootstrap_mapping x0, x4, x5, x1, x2, x6, x10, x11, x12, x13
++
+ 	b Lbootstrap_tables_ready
+ Lbootstrap_tables_exhausted:
+ 	// MMU is still off. Stop with the offending cursor/end preserved for
+@@ -756,6 +762,17 @@ common_start:
+ 	MOV64   x0, SCTLR_EL1_DEFAULT
+ 	MSR_SCTLR_EL1_X0
+ 	isb		sy
++	/* DIAG BAR 1 (RED) after MMU ON */
++	movz	x9, #0x9d40, lsl #16
++	movz	x10, #0x0080, lsl #16
++	add	x9, x9, x10
++	movz	x10, #0x00ff, lsl #16
++	orr	x10, x10, #0xff000000
++	movz	x11, #0x6000
++11:	str	w10, [x9], #4
++	subs	x11, x11, #1
++	b.ne	11b
++	dsb	sy
+ 
+ #if !VMAPPLE
+ 	MOV64   x1, SCTLR_EL1_DEFAULT

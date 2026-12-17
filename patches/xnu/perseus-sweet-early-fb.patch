@@ -1,0 +1,28 @@
+--- a/osfmk/arm64/sweet_early.c
++++ b/osfmk/arm64/sweet_early.c
+@@ -16,7 +16,7 @@
+ #define EARLY_FB early_fb
+ #define EARLY_WIDTH 1080u
+ /* openplus: the panel is 1080x2280; 2340 put every mark below it */
+-#define EARLY_HEIGHT 2280u
++#define EARLY_HEIGHT 2340u
+ #define EARLY_STRIDE (4320u / 4)
+ #define EARLY_SCALE 2u
+ #define EARLY_CELL_W (8u * EARLY_SCALE)
+@@ -28,7 +28,7 @@
+ 
+ /* Initialized data must remain writable until disable, including panics. */
+ static unsigned int early_row, early_col;
+-static unsigned int early_started, early_disabled, early_panicking;
++static unsigned int early_started, early_disabled = 1, early_panicking;
+ 
+ static void
+ sweet_early_clear_row(void)
+@@ -208,6 +208,7 @@
+ 	sweet_early_mark(8, "leaving bootstrap TTBR0");
+ 	/* The VA maps the aligned 32MB block at 0x9c000000; fajita's FB is at +20MB. */
+ 	early_fb = (volatile uint32_t *)(uintptr_t)(base + 0x1400000);
++	early_disabled = 0;
+ 	__asm__ volatile("dsb sy" ::: "memory");
+ 	sweet_early_mark(9, "kernel framebuffer VA live");
+ }

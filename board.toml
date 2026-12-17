@@ -1,0 +1,226 @@
+schema_version = 2
+
+[board]
+name = "perseus"
+soc = "SDM845"
+soc_source = "sdm845"
+os_profile = "ios-16.7.16-20H392"
+description = "Xiaomi Mi MIX 3 Palace Museum Edition (perseus), SDM845, 10 GB RAM, 1080x2340"
+kit = "perseus"
+example = false
+
+[components]
+include = [
+  "ArmCpu",
+  "ArmDTPlatform",
+  "XnuPrelink",
+  "DarwinBoot",
+]
+
+[kernel]
+defconfig = "perseus_ios16_mainline_defconfig"
+patch_series = [
+  "soc:patches/xnu/series",
+  "os:patches/xnu/series",
+  "device:patches/xnu/series",
+]
+archives = [
+  "build-corecrypto-14.py",
+  "build-corecrypto-14.py --namespace",
+  "component:ArmDTPlatform",
+  "component:ArmCpu",
+  "build-mockfs-fixture.py",
+  "build-libpthread-kernel.py",
+  "/home/unixnu/work/UniXNU-perseus/scripts/build-perseus-pmgr.py",
+]
+
+[firmware]
+config = "perseus"
+dsc = "Platforms/Xiaomi/perseusPkg/perseus.dsc"
+fd = "Build/perseusPkg/{target}_CLANGPDB/FV/SILICIUM_UEFI.fd"
+patches = [
+  "Resources/MuPatches/Boot-Manager.patch",
+  "Resources/MuPatches/Timer.patch",
+  "Resources/MuPatches/Usb-Bus.patch",
+]
+submodules = [
+  "Binaries",
+  "Common/Mu",
+  "Common/Mu_OEM_Sample",
+  "Silicium-ACPI",
+  "Silicon/Silicium/OpensslPkg/Library/OpensslLib/openssl",
+]
+packages = [
+  "{uefi}",
+  "{uefi}/Platforms/Xiaomi",
+  "{tree}/package",
+  "{tree}/drivers/DarwinBoot",
+  "{edk2}",
+  "{uefi}/Common/Mu",
+  "{uefi}/Common/Mu_OEM_Sample",
+  "{uefi}/Silicon/Qualcomm",
+  "{uefi}/Silicon/Silicium",
+  "{uefi}/Silicium-ACPI",
+  "{uefi}/Silicium-ACPI/Platforms/Xiaomi",
+  "{uefi}/Silicium-ACPI/Silicon/Qualcomm",
+]
+
+[firmware.defines]
+ENABLE_SECUREBOOT = "0"
+UNIXNU_PAYLOAD = "1"
+USE_CUSTOM_DISPLAY_DRIVER = "0"
+
+[bootimg]
+cmdline = "console=ttyMSM0,115200n8"
+
+[payload]
+volume = "PERSEUSESP"
+size_mib = 64
+loader = "firmware"
+title = "perseus: UniXNU XNU bring-up"
+dram_size = "0x1f0000000"
+panic_screen = false
+kernel_args = ["-v", "serial=0", "debug=0x14e", "dk=0", "cpus=8", "smp=1", "armcpu-self-ipi=1", "ignition_level=1", "launchd_unsecure_cache=1", "kt_fixed_zones=120", "-no_slto_panic", "use_contiguous_hint=0", "sched_preemption_disable_debug_mode=0", "interrupt-masked-debug-mode=0", "validation_disables=0x11040", "wdt=-1", "offline-legacy-register=1", "offline-legacy-gop=1", "offline-legacy-pm=1", "offline-legacy-validate=1", "offline-legacy-transfer=1", "offline-legacy-cpu-present=1", "offline-legacy-phase=4", "vsync=60", "vsync-fixed=1", "owner-dataprotect=1", "fb-gpu=1", "early-retire=1", "fb-wc=1", "offline-legacy-logical-w=1125", "offline-legacy-logical-h=2436", "gpu-prime=0"]
+
+[payload.adt]
+tool = "scripts/make-perseus-adt.py"
+owned_memory_size = "0x1e0000000"
+cpu_regs = "0"
+psci_method = "smc"
+root_match_volume_uuid = "DADD93F8-DBBF-4B17-A1DF-0F11E64172F7"
+
+[kernel.prelink]
+tool = "kits/XnuPrelink/emit_prelink.py"
+kernel = "build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/mach.development.bcm2837"
+
+[device_tree]
+source = "dts/perseus.dts"
+
+[bootimg.image]
+tags_offset = 0x1e00000
+ramdisk_offset = 0x2000000
+ramdisk_compression = "uefi-chunks"
+
+[adt.arm-io.intc.u32]
+virtual-timer-intid = 19
+
+[adt.arm-io.gic.u32]
+virtual-timer-intid = 19
+
+[adt.sweet-ufs.bytes]
+reg = "0040d801000000000025000000000000"
+
+[adt.root.strings]
+compatible = ["D22AP", "iPhone10,3", "AppleARM"]
+
+[adt.root.string]
+model = "iPhone10,3"
+target-type = "D22"
+target-sub-type = "D22AP"
+manufacturer = "Apple Inc."
+
+[adt.chosen.u32]
+chip-id = 0x8015
+debug-enabled = 1
+display-scale = 3
+certificate-production-status = 0
+effective-production-status-ap = 0
+certificate-security-mode = 1
+effective-security-mode-sep = 1
+
+[adt.chosen.asmb.u64]
+lp-sip0 = 0x6f
+
+[adt.chosen.asmb.u32]
+lp-sip1 = 1
+
+[adt.defaults.u32]
+no-effaceable-storage = 1
+
+[adt.buttons.strings]
+button-names = ["volup", "voldown", "hold"]
+
+[adt.buttons.u32]
+home-button-type = 2
+opposed-power-vol-buttons = 1
+
+[adt.arm-io.wdt.u32]
+no-pmu = 1
+
+[adt.chosen.u64]
+unique-chip-id = 0x123456789abcdef0
+
+[adt.chosen.string]
+firmware-version = "UniXNU"
+system-firmware-version = "UniXNU"
+
+[adt.chosen.bytes]
+boot-manifest-hash = "111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111"
+
+[adt.product.bytes]
+"sandman-support" = "01000000"
+"display-mirroring" = "01000000"
+"car-integration" = "01000000"
+"assistant" = "01000000"
+"lockdown-certtype" = "01000000"
+"ui-pip" = "01000000"
+"wifi-chipset" = "3433353700"
+"product-name" = "6950686f6e65205800"
+"hearingaid-audio-equalization" = "01000000"
+"RF-exposure-separation-distance" = "05000000"
+"mobiledevice-min-ver" = "3134303000"
+"product-id" = "fd079b298144a7deb4d7c87fef3eb474d8f0e7eb"
+"gps-capable" = "01000000"
+"product-description" = "6950686f6e65205800"
+"allow-32bit-apps" = "01000000"
+"low-power-wallet-mode" = "01000000"
+"builtin-mics" = "04000000"
+"has-boot-chime" = "00000000"
+"supports-burnin-mitigation" = "01000000"
+"compatible-device-fallback" = "6950686f6e65392c3200"
+"device-perf-memory-class" = "04000000"
+"artwork-scale-factor" = "03000000"
+"baseband-chipset" = "6d6176313700"
+"hearingaid-low-energy-audio" = "01000000"
+"ui-background-quality" = "64000000"
+"supports-avatars" = ""
+"public-key-accelerator" = "01000000"
+"disable-globe-map" = ""
+"artwork-device-idiom" = "70686f6e6500"
+"device-color-policy" = "00000000"
+"graphics-featureset-class" = "4150504c453400"
+"siri-gesture" = "01000000"
+"supports-maps-optical-heading" = ""
+"compatible-app-variant" = "3000"
+"artwork-dynamic-displaymode" = "3000"
+"bluetooth-le" = "01000000"
+"watch-companion" = "01000000"
+"has-applelpm" = "00000000"
+"iap2-protocol-supported" = "01000000"
+"ephemeral-data-mode" = "00000000"
+"activation-protocol-version" = "02000000"
+"volume-up-button-location" = "78b00900ff96140030e00300ca9d010010270000"
+"ptp-large-files" = "01000000"
+"udid-version" = "01000000"
+"offline-dictation" = "01000000"
+"location-reminders" = "01000000"
+"ui-weather-quality" = "64000000"
+"graphics-featureset-fallbacks" = "4150504c45333a4150504c453376313a4150504c45323a4150504c45313a474c4553322c3000"
+"dictation" = "01000000"
+"itunes-min-ver" = "03070c00"
+"artwork-display-gamut" = "503300"
+"front-cam-offset-from-center" = "d00101009e1d0000e803000000000000"
+"ui-reachability" = "01000000"
+"volume-down-button-location" = "78b00900ff96140048d00500ca9d010010270000"
+"personal-hotspot" = "01000000"
+"single-stage-boot" = "01000000"
+"mobiledevice-beta-min-ver" = "313139302e3130302e3200"
+"oled-display" = "01000000"
+"thin-bezel" = "01000000"
+"artwork-device-subtype" = "84090000"
+"side-button-location" = "75f300002a0f020000710000ea3f0000e8030000"
+
+[adt.sweet-fbcon.u32]
+width = 1080
+height = 2340
+stride = 4320

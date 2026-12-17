@@ -1,0 +1,4 @@
+device:patches/xnu/iokitcpp-kernel-content.patch
+device:patches/xnu/kalloc-cpp-void-ptr.patch
+device:patches/xnu/zzw-native-adreno-sandbox-grant.patch
+device:patches/xnu/perseus-gpu-addon.patch

@@ -1,0 +1,343 @@
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -6870,6 +6870,332 @@
+  * 3		2		NA		/usr/appleinternal/sbin/launchd.development
+  * 4		3		1		/sbin/launchd
+  */
++extern int perseus_find_iomedia_bsd_name(const char *prop_key, const char *prop_val, char *out_path, size_t out_len);
++extern uint64_t dyld_flags;
++
++static void
++perseus_mkdir_chown(proc_t p, user_addr_t scratch, const char *path, int mode, int uid, int gid)
++{
++	int32_t retval = 0;
++	struct mkdir_args ma = { .path = scratch + 0x100, .mode = mode };
++	if (copyout(path, ma.path, strlen(path) + 1) == 0) {
++		(void)mkdir(p, &ma, &retval);
++		struct chmod_args cma = { .path = scratch + 0x100, .mode = mode };
++		(void)chmod(p, &cma, &retval);
++		if (uid >= 0 || gid >= 0) {
++			struct chown_args ca = { .path = scratch + 0x100, .uid = uid, .gid = gid };
++			(void)chown(p, &ca, &retval);
++		}
++	}
++}
++
++static void
++perseus_seed_file(proc_t p, user_addr_t scratch, const char *file_path, int file_mode, const char *content)
++{
++	vnode_t vp = NULLVP;
++	vfs_context_t ctx = vfs_context_current();
++	if (vnode_open(file_path, O_CREAT | O_RDWR | O_TRUNC, file_mode, 0, &vp, ctx) == 0 && vp != NULLVP) {
++		if (content && content[0] != '\0') {
++			(void)vn_rdwr(UIO_WRITE, vp, __DECONST(caddr_t, content), (int)strlen(content), 0, UIO_SYSSPACE, IO_NODELOCKED, vfs_context_ucred(ctx), NULL, p);
++		}
++		(void)vnode_close(vp, FWRITE, ctx);
++	}
++}
++
++static void
++perseus_early_mounts(proc_t p, user_addr_t scratch)
++{
++	char dev_path[64];
++	int32_t retval = 0;
++	int err;
++
++	/* 1. Union-mount Apple 20H392 SystemOS (Cryptex1 / dyld shared cache) onto / */
++	if (perseus_find_iomedia_bsd_name("UUID", "96096B28-B6DC-4BC7-9D3A-2632A0FE53F1", dev_path, sizeof(dev_path))) {
++		user64_addr_t spec = scratch + 0x160;
++		uint8_t mount_data[0x150];
++		uint64_t mount_flags = MNT_RDONLY;
++		uint16_t mount_mode = 1;
++		uint32_t anon_owner = 99;
++		struct mount_args req = {
++			.type = scratch + 0x100,
++			.path = scratch + 0x120,
++			.flags = MNT_RDONLY | MNT_UNION,
++			.data = scratch + 0x200,
++		};
++		bzero(mount_data, sizeof(mount_data));
++		memcpy(mount_data, &spec, sizeof(spec));
++		memcpy(mount_data + 8, &mount_flags, sizeof(mount_flags));
++		memcpy(mount_data + 16, &mount_mode, sizeof(mount_mode));
++		memcpy(mount_data + 0x144, &anon_owner, sizeof(anon_owner));
++		memcpy(mount_data + 0x148, &anon_owner, sizeof(anon_owner));
++		if (copyout("apfs", req.type, 5) == 0 &&
++		    copyout("/", req.path, 2) == 0 &&
++		    copyout(dev_path, spec, strlen(dev_path) + 1) == 0 &&
++		    copyout(mount_data, req.data, sizeof(mount_data)) == 0) {
++			err = mount(p, &req, &retval);
++			printf("perseus: union-mount SystemOS (%s) on / -> %d\n", dev_path, err);
++		}
++	} else {
++		printf("perseus: SystemOS IOMedia not found\n");
++	}
++
++	/* 2. Plain RW mount of writable HFS+ Data GPT partition onto /private/var (NOT MNT_UNION!) */
++	if (perseus_find_iomedia_bsd_name("Content", "48465300-0000-11AA-AA11-00306543ECAC", dev_path, sizeof(dev_path))) {
++		user64_addr_t spec = scratch + 0x160;
++		uint8_t hfs_data[0x80];
++		struct mount_args req = {
++			.type = scratch + 0x100,
++			.path = scratch + 0x120,
++			.flags = 0,
++			.data = scratch + 0x200,
++		};
++		bzero(hfs_data, sizeof(hfs_data));
++		memcpy(hfs_data, &spec, sizeof(spec));
++		if (copyout("hfs", req.type, 4) == 0 &&
++		    copyout("/private/var", req.path, 13) == 0 &&
++		    copyout(dev_path, spec, strlen(dev_path) + 1) == 0 &&
++		    copyout(hfs_data, req.data, sizeof(hfs_data)) == 0) {
++			err = mount(p, &req, &retval);
++			printf("perseus: mount RW Data (%s) on /private/var -> %d\n", dev_path, err);
++			if (err == 0) {
++				if (copyout("/private/var", scratch + 0x100, 13) == 0) {
++					struct chown_args rca = { .path = scratch + 0x100, .uid = 0, .gid = 0 };
++					struct chmod_args rma = { .path = scratch + 0x100, .mode = 0755 };
++					int e_own = chown(p, &rca, &retval);
++					int e_mod = chmod(p, &rma, &retval);
++					printf("perseus: /private/var chown=%d chmod=%d\n", e_own, e_mod);
++				}
++				static const struct { const char *p; int m; int u; int g; } kDirs[] = {
++					{"/private/var/Keychains", 0755, 64, 0},
++					{"/private/var/Managed Preferences", 0755, 0, 0},
++					{"/private/var/Managed Preferences/mobile", 0755, 501, 501},
++					{"/private/var/MobileAsset", 0755, 0, 0},
++					{"/private/var/MobileDevice", 0755, 0, 0},
++					{"/private/var/MobileSoftwareUpdate", 0755, 0, 0},
++					{"/private/var/audit", 0700, 0, 0},
++					{"/private/var/buddy", 0700, 501, 501},
++					{"/private/var/containers", 0755, 0, 0},
++					{"/private/var/containers/Bundle", 0755, 33, 33},
++					{"/private/var/containers/Bundle/Application", 0755, 0, 0},
++					{"/private/var/containers/Data", 0755, 0, 0},
++					{"/private/var/containers/Data/Application", 0755, 0, 0},
++					{"/private/var/containers/Data/System", 0755, 0, 0},
++					{"/private/var/containers/Data/InternalDaemon", 0755, 0, 0},
++					{"/private/var/containers/Shared", 0755, 0, 0},
++					{"/private/var/containers/Shared/SystemGroup", 0755, 0, 0},
++					{"/private/var/containers/Temp", 0755, 0, 0},
++					{"/private/var/datamigrator", 0755, 501, 501},
++					{"/private/var/db", 0755, 0, 0},
++					{"/private/var/db/timezone", 0755, 0, 0},
++					{"/private/var/db/diagnostics", 0751, 272, 272},
++					{"/private/var/db/diagnostics/timesync", 0755, 272, 272},
++					{"/private/var/db/uuidtext", 0755, 272, 272},
++					{"/private/var/db/com.apple.xpc.launchd", 0755, 0, 0},
++					{"/private/var/db/lockdown", 0700, 213, 213},
++					{"/private/var/db/lsd", 0755, 501, 501},
++					{"/private/var/db/Sandbox", 0700, 0, 0},
++					{"/private/var/db/timed", 0750, 266, 266},
++					{"/private/var/db/biome", 0700, 501, 501},
++					{"/private/var/db/systemstats", 0755, 0, 0},
++					{"/private/var/db/fpsd", 0750, 501, 501},
++					{"/private/var/db/sysdiagnose", 0755, 0, 0},
++					{"/private/var/empty", 0755, 0, 0},
++					{"/private/var/folders", 0755, 0, 0},
++					{"/private/var/hardware", 0755, 0, 0},
++					{"/private/var/installd", 0755, 33, 33},
++					{"/private/var/keybags", 0700, 0, 0},
++					{"/private/var/log", 0755, 0, 0},
++					{"/private/var/log/com.apple.xpc.launchd", 0755, 0, 0},
++					{"/private/var/logs", 0755, 0, 0},
++					{"/private/var/mobile", 0755, 501, 501},
++					{"/private/var/mobile/Library", 0755, 501, 501},
++					{"/private/var/mobile/Library/Preferences", 0755, 501, 501},
++					{"/private/var/mobile/Library/Caches", 0755, 501, 501},
++					{"/private/var/mobile/Library/Logs", 0755, 501, 501},
++					{"/private/var/mobile/Library/TCC", 0755, 501, 501},
++					{"/private/var/mobile/Library/SpringBoard", 0755, 501, 501},
++					{"/private/var/mobile/Library/BackBoard", 0755, 501, 501},
++					{"/private/var/mobile/Media", 0755, 501, 501},
++					{"/private/var/mobile/Containers", 0755, 501, 501},
++					{"/private/var/mobile/Containers/Data", 0755, 501, 501},
++					{"/private/var/mobile/Containers/Data/Application", 0755, 501, 501},
++					{"/private/var/mobile/Containers/Data/InternalDaemon", 0755, 501, 501},
++					{"/private/var/mobile/Containers/Data/PluginKitPlugin", 0755, 501, 501},
++					{"/private/var/mobile/Containers/Data/Temp", 0755, 501, 501},
++					{"/private/var/mobile/Containers/Shared", 0755, 501, 501},
++					{"/private/var/mobile/Containers/Shared/AppGroup", 0755, 501, 501},
++					{"/private/var/mobile/tmp", 0777, 501, 501},
++					{"/private/var/msgs", 0755, 0, 0},
++					{"/private/var/networkd", 0755, 24, 24},
++					{"/private/var/preferences", 0755, 0, 0},
++					{"/private/var/preferences/SystemConfiguration", 0755, 0, 0},
++					{"/private/var/protected", 0755, 0, 0},
++					{"/private/var/root", 0750, 0, 0},
++					{"/private/var/root/Library", 0755, 0, 0},
++					{"/private/var/root/Library/Preferences", 0755, 0, 0},
++					{"/private/var/root/Library/Caches", 0755, 0, 0},
++					{"/private/var/root/Library/Lockdown", 0755, 0, 0},
++					{"/private/var/run", 0775, 0, 1},
++					{"/private/var/select", 0755, 0, 0},
++					{"/private/var/staged_system_apps", 0755, 501, 501},
++					{"/private/var/tmp", 01777, 0, 0},
++					{"/private/var/vm", 0755, 0, 0},
++					{"/private/var/wireless", 0755, 25, 25},
++				};
++				{
++					struct unlink_args ua = { .path = scratch + 0x100 };
++					if (copyout("/private/var/cores/watchdogd.core", ua.path, 34) == 0)
++						(void)unlink(p, &ua, &retval);
++					struct rmdir_args ra = { .path = scratch + 0x100 };
++					if (copyout("/private/var/cores", ra.path, 19) == 0)
++						(void)rmdir(p, &ra, &retval);
++				}
++				for (size_t i = 0; i < sizeof(kDirs) / sizeof(kDirs[0]); i++) {
++					perseus_mkdir_chown(p, scratch, kDirs[i].p, kDirs[i].m, kDirs[i].u, kDirs[i].g);
++				}
++				static const char kSystemBag[] =
++				    "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
++				    "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
++				    "<plist version=\"1.0\"><dict><key>KeyBagKeys</key><data>U1dFRVQ=</data></dict></plist>\n";
++				perseus_seed_file(p, scratch, "/private/var/keybags/systembag.kb", 0600, kSystemBag);
++				perseus_seed_file(p, scratch, "/private/var/db/diagnostics/.migrated", 0644, "");
++				perseus_seed_file(p, scratch, "/private/var/db/uuidtext/.migrated", 0644, "");
++				perseus_seed_file(p, scratch, "/private/var/db/diagnostics/timesync/.migrated", 0644, "");
++				static const char kDisabledPlist[] =
++				    "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
++				    "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
++				    "<plist version=\"1.0\"><dict>"
++				    "<key>com.apple.watchdogd</key><true/>"
++				    "<key>com.apple.CommCenter</key><true/>"
++				    "<key>com.apple.mediaserverd</key><true/>"
++				    "<key>com.apple.assistantd</key><true/>"
++				    "<key>com.apple.ScreenTimeAgent</key><true/>"
++				    "<key>com.apple.liveactivitiesd</key><true/>"
++				    "<key>com.apple.identityservicesd</key><true/>"
++				    "<key>com.apple.locationd</key><true/>"
++				    "<key>com.apple.photoanalysisd</key><true/>"
++				    "<key>com.apple.mediaanalysisd</key><true/>"
++				    "<key>com.apple.mobile.obliteration</key><true/>"
++				    "<key>com.apple.routined</key><true/>"
++				    "<key>com.apple.contextstored</key><true/>"
++				    "<key>com.apple.mediastream.mstreamd</key><true/>"
++				    "<key>com.apple.icloud.searchpartyd</key><true/>"
++				    "<key>com.apple.findmy.findmybeaconingd</key><true/>"
++				    "<key>com.apple.familycircled</key><true/>"
++				    "<key>com.apple.financed</key><true/>"
++				    "<key>com.apple.softwareupdateservicesd</key><true/>"
++				    "<key>com.apple.ndoagent</key><true/>"
++				    "<key>com.apple.biomesyncd</key><true/>"
++				    "<key>com.apple.email.maild</key><true/>"
++				    "<key>com.apple.amsengagementd</key><true/>"
++				    "<key>com.apple.adid</key><true/>"
++				    "<key>com.apple.fairplayd.A2</key><true/>"
++				    "<key>com.apple.passd</key><true/>"
++				    "<key>com.apple.coreduetd</key><true/>"
++				    "<key>com.apple.PerfPowerServices</key><true/>"
++				    "<key>com.apple.PerfPowerServicesExtended</key><true/>"
++				    "<key>com.apple.perfpowermetricd</key><true/>"
++				    "<key>com.apple.siriinferenced</key><true/>"
++				    "<key>com.apple.siriknowledged</key><true/>"
++				    "<key>com.apple.siriactionsd</key><true/>"
++				    "<key>com.apple.duetexpertd</key><true/>"
++				    "<key>com.apple.modelcatalogd</key><true/>"
++				    "<key>com.apple.cameracaptured</key><true/>"
++				    "</dict></plist>\n";
++				perseus_seed_file(p, scratch, "/private/var/db/com.apple.xpc.launchd/disabled.plist", 0644, kDisabledPlist);
++				perseus_seed_file(p, scratch, "/private/var/db/com.apple.xpc.launchd/disabled.migrated", 0644, "");
++				static const char kMigrationPlist[] =
++				    "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
++				    "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
++				    "<plist version=\"1.0\"><dict>"
++				    "<key>LastSystemVersion</key><string>20H392</string>"
++				    "<key>LastBuildVersion</key><string>20H392</string>"
++				    "<key>DMUserDataDisposition</key><dict><key>SyntheticDidUpgrade</key><false/><key>buildVersion</key><string>20H392</string></dict>"
++				    "</dict></plist>\n";
++				static const char kBuddyPlist[] =
++				    "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
++				    "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
++				    "<plist version=\"1.0\"><dict>"
++				    "<key>SetupDone</key><true/>"
++				    "<key>SetupFinishedAllSteps</key><true/>"
++				    "<key>SetupVersion</key><integer>11</integer>"
++				    "<key>daemonizeNeedsToRun</key><false/>"
++				    "</dict></plist>\n";
++				static const char kSpringBoardPlist[] =
++				    "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
++				    "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
++				    "<plist version=\"1.0\"><dict>"
++				    "<key>BKNoWatchdogs</key><true/>"
++				    "<key>MCForceShowCloudConfigurationUI</key><false/>"
++				    "<key>FBLaunchWatchdogExceptions</key><dict><key>com.apple.purplebuddy</key><real>100.0</real></dict>"
++				    "<key>SBDisableAutoDim</key><true/>"
++				    "<key>SBDontDimOrLockOnAC</key><true/>"
++				    "<key>SBDisableIdleSleep</key><true/>"
++				    "</dict></plist>\n";
++				perseus_seed_file(p, scratch, "/private/var/mobile/Library/Preferences/com.apple.migration.plist", 0644, kMigrationPlist);
++				perseus_seed_file(p, scratch, "/private/var/mobile/Library/Preferences/com.apple.purplebuddy.plist", 0644, kBuddyPlist);
++				perseus_seed_file(p, scratch, "/private/var/mobile/Library/Preferences/com.apple.springboard.plist", 0644, kSpringBoardPlist);
++				{
++				static const char kBuddyNotBackedUp[] =
++				    "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
++				    "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
++				    "<plist version=\"1.0\"><dict>"
++				    "<key>ShouldRunDiagnosticsMiniBuddy</key><false/>"
++				    "<key>ShouldRunHSA2MiniBuddy</key><false/>"
++				    "<key>ShouldRunKeychainSyncMiniBuddy</key><false/>"
++				    "<key>ShouldRunMesaMiniBuddy</key><false/>"
++				    "<key>ShouldRunPaymentMiniBuddy</key><false/>"
++				    "<key>ShouldRunStandardMiniBuddy</key><false/>"
++				    "<key>SilentICDPUpgrade</key><false/>"
++				    "</dict></plist>\n";
++				static const char kMcNotBackedUp[] =
++				    "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
++				    "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
++				    "<plist version=\"1.0\"><dict>"
++				    "<key>LockdownActivationIndicatesCloudConfigurationAvailable</key><false/>"
++				    "</dict></plist>\n";
++				perseus_seed_file(p, scratch, "/private/var/mobile/Library/Preferences/com.apple.purplebuddy.notbackedup.plist", 0644, kBuddyNotBackedUp);
++				perseus_seed_file(p, scratch, "/private/var/mobile/Library/Preferences/com.apple.managedconfiguration.notbackedup.plist", 0644, kMcNotBackedUp);
++				perseus_seed_file(p, scratch, "/private/var/db/uuidtext/.migrated", 0644, "");
++				static const char kCAPlist[] =
++				    "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
++				    "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
++				    "<plist version=\"1.0\"><dict>"
++				    "<key>CAEnableDeepFramebuffer</key><false/>"
++				    "<key>CAEnableFramebufferCompression</key><false/>"
++				    "<key>CAEnableIOSurfaceCompression</key><false/>"
++				    "</dict></plist>\n";
++				perseus_seed_file(p, scratch, "/private/var/root/Library/Preferences/backboardd.plist", 0644, kCAPlist);
++				perseus_seed_file(p, scratch, "/private/var/root/Library/Preferences/.GlobalPreferences.plist", 0644, kCAPlist);
++				perseus_seed_file(p, scratch, "/private/var/mobile/Library/Preferences/backboardd.plist", 0644, kCAPlist);
++				perseus_seed_file(p, scratch, "/private/var/mobile/Library/Preferences/.GlobalPreferences.plist", 0644, kCAPlist);
++					static const char *kMobilePlists[] = {
++						"/private/var/mobile/Library/Preferences/com.apple.migration.plist",
++						"/private/var/mobile/Library/Preferences/com.apple.purplebuddy.plist",
++						"/private/var/mobile/Library/Preferences/com.apple.springboard.plist",
++						"/private/var/mobile/Library/Preferences/com.apple.purplebuddy.notbackedup.plist",
++						"/private/var/mobile/Library/Preferences/com.apple.managedconfiguration.notbackedup.plist",
++						"/private/var/mobile/Library/Preferences/backboardd.plist",
++						"/private/var/mobile/Library/Preferences/.GlobalPreferences.plist",
++					};
++					for (size_t i = 0; i < 7; i++) {
++						struct chown_args ca = { .path = scratch + 0x100, .uid = 501, .gid = 501 };
++						if (copyout(kMobilePlists[i], ca.path, strlen(kMobilePlists[i]) + 1) == 0)
++							(void)chown(p, &ca, &retval);
++					}
++				}
++				printf("perseus: seeded RW /private/var skeleton (%zu dirs)\n", sizeof(kDirs) / sizeof(kDirs[0]));
++			}
++		}
++	} else {
++		printf("perseus: Data HFS IOMedia not found\n");
++	}
++
++	/* 3. Bypass libignition (bit 3) just like UniXNU offline-owner-systemos-mount */
++	dyld_flags |= UINT64_C(8);
++	printf("perseus: dyld_flags=0x%llx\n", (unsigned long long)dyld_flags);
++}
++
+ void
+ load_init_program(proc_t p)
+ {
+@@ -6883,6 +7154,7 @@
+ #if CONFIG_MEMORYSTATUS
+ 	(void) memorystatus_init_at_boot_snapshot();
+ #endif /* CONFIG_MEMORYSTATUS */
++	perseus_early_mounts(p, (user_addr_t)scratch_addr);
+ 
+ #if DEBUG || DEVELOPMENT
+ 	/* Check for boot-arg suffix first */

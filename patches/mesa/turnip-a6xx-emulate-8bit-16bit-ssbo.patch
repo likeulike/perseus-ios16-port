@@ -1,0 +1,171 @@
+diff --git a/src/freedreno/ir3/ir3_nir.c b/src/freedreno/ir3/ir3_nir.c
+index c7430bd..ac3f692 100644
+--- a/src/freedreno/ir3/ir3_nir.c
++++ b/src/freedreno/ir3/ir3_nir.c
+@@ -1175,22 +1175,36 @@ ir3_mem_access_size_align(nir_intrinsic_op intrin, uint8_t bytes,
+    align = nir_combined_align(align, align_offset);
+    assert(util_is_power_of_two_nonzero(align));
+ 
++   const struct ir3_compiler *compiler = cb_data;
++   bool allow_8bit = true;
++   bool allow_16bit = true;
++
++   if (compiler && (intrin == nir_intrinsic_load_ssbo ||
++                    intrin == nir_intrinsic_store_ssbo)) {
++      allow_8bit = compiler->options.storage_8bit;
++      allow_16bit = compiler->options.storage_16bit;
++   }
++
+    /* But if we're only aligned to 1 byte, use 8-bit loads. If we're only
+     * aligned to 2 bytes, use 16-bit loads, unless we needed 8-bit loads due to
+     * the size.
+     */
+-   if ((bytes & 1) || (align == 1))
++   if (((bytes & 1) || (align == 1)) && allow_8bit)
+       bit_size = 8;
+-   else if ((bytes & 2) || (align == 2))
++   else if (((bytes & 2) || (align == 2)) && allow_16bit)
+       bit_size = 16;
+-   else if (bit_size >= 32)
++   else if (bit_size >= 32 || !allow_8bit || !allow_16bit)
+       bit_size = 32;
+ 
+    if (intrin == nir_intrinsic_load_ubo)
+       bit_size = 32;
+ 
++   uint8_t num_components = MAX2(1, MIN2(bytes / (bit_size / 8), 4));
++   if (bit_size == 32 && align < 4)
++      num_components = 1;
++
+    return (nir_mem_access_size_align){
+-      .num_components = MAX2(1, MIN2(bytes / (bit_size / 8), 4)),
++      .num_components = num_components,
+       .bit_size = bit_size,
+       .align = bit_size / 8,
+       .shift = nir_mem_access_shift_method_scalar,
+@@ -1549,6 +1563,7 @@ ir3_nir_lower_variant(struct ir3_shader_variant *so,
+                nir_var_mem_global | nir_var_mem_shared |
+                nir_var_function_temp | nir_var_mem_ssbo,
+       .callback = ir3_mem_access_size_align,
++      .cb_data = so->compiler,
+    };
+ 
+    progress |= OPT(s, nir_lower_mem_access_bit_sizes, &mem_bit_size_options);
+diff --git a/src/freedreno/vulkan/tu_descriptor_set.cc b/src/freedreno/vulkan/tu_descriptor_set.cc
+index 2ff6826..71b4215 100644
+--- a/src/freedreno/vulkan/tu_descriptor_set.cc
++++ b/src/freedreno/vulkan/tu_descriptor_set.cc
+@@ -1136,6 +1136,10 @@ write_buffer_descriptor_addr(const struct tu_device *device,
+ 
+    uint64_t va = buffer_info->address;
+    uint32_t range = buffer_info->range;
++   if ((!info->props.storage_8bit || !info->props.storage_16bit) &&
++       info->chip >= 6 && range <= UINT32_MAX - 3) {
++      range = align(range, 4);
++   }
+ 
+    if (info->props.storage_16bit) {
+       fdl6_buffer_view_init<CHIP>(dst, PIPE_FORMAT_R16_UINT, tu_swiz(X, Y, Z, W), va, range, 1, ssbo_emulation_mode);
+diff --git a/src/freedreno/vulkan/tu_device.cc b/src/freedreno/vulkan/tu_device.cc
+index 0a76094..eec765c 100644
+--- a/src/freedreno/vulkan/tu_device.cc
++++ b/src/freedreno/vulkan/tu_device.cc
+@@ -204,8 +204,8 @@ get_device_extensions(const struct tu_physical_device *device,
+       (!device->info->props.has_sw_fuse || device->has_raytracing);
+ 
+    *ext = (struct vk_device_extension_table) { .table = {
+-      .KHR_8bit_storage = device->info->props.storage_8bit,
+-      .KHR_16bit_storage = device->info->props.storage_16bit,
++      .KHR_8bit_storage = device->info->props.storage_8bit || device->info->chip >= 6,
++      .KHR_16bit_storage = device->info->props.storage_16bit || device->info->chip >= 6,
+       .KHR_acceleration_structure = has_raytracing,
+       .KHR_bind_memory2 = true,
+       .KHR_buffer_device_address = true,
+@@ -481,7 +481,8 @@ tu_get_features(struct tu_physical_device *pdevice,
+    features->inheritedQueries = true;
+ 
+    /* Vulkan 1.1 */
+-   features->storageBuffer16BitAccess            = pdevice->info->props.storage_16bit;
++   features->storageBuffer16BitAccess            =
++      pdevice->info->props.storage_16bit || pdevice->info->chip >= 6;
+    features->uniformAndStorageBuffer16BitAccess  = false;
+    features->storagePushConstant16               = false;
+    features->storageInputOutput16                = false;
+@@ -502,7 +503,8 @@ tu_get_features(struct tu_physical_device *pdevice,
+    /* Vulkan 1.2 */
+    features->samplerMirrorClampToEdge            = true;
+    features->drawIndirectCount                   = true;
+-   features->storageBuffer8BitAccess             = pdevice->info->props.storage_8bit;
++   features->storageBuffer8BitAccess             =
++      pdevice->info->props.storage_8bit || pdevice->info->chip >= 6;
+    features->uniformAndStorageBuffer8BitAccess   = false;
+    features->storagePushConstant8                = false;
+    features->shaderBufferInt64Atomics =
+diff --git a/src/freedreno/vulkan/tu_shader.cc b/src/freedreno/vulkan/tu_shader.cc
+index d99d55c..fd6e034 100644
+--- a/src/freedreno/vulkan/tu_shader.cc
++++ b/src/freedreno/vulkan/tu_shader.cc
+@@ -3200,6 +3200,42 @@ tu_shader_deserialize(struct vk_pipeline_cache *cache,
+    return &shader->base;
+ }
+ 
++static nir_mem_access_size_align
++tu_ssbo_mem_access_size_align(nir_intrinsic_op intrin, uint8_t bytes,
++                              uint8_t bit_size, uint32_t align,
++                              uint32_t align_offset, bool offset_is_const,
++                              enum gl_access_qualifier access, const void *cb_data)
++{
++   const struct fd_dev_info *info =
++      static_cast<const struct fd_dev_info *>(cb_data);
++   align = nir_combined_align(align, align_offset);
++   assert(util_is_power_of_two_nonzero(align));
++
++   if ((bit_size == 8 || (bytes & 1) || align == 1) && !info->props.storage_8bit) {
++      bit_size = 32;
++   } else if ((bit_size == 16 || (bytes & 2) || align == 2) &&
++              !info->props.storage_16bit) {
++      bit_size = 32;
++   } else if ((bytes & 1) || (align == 1)) {
++      bit_size = 8;
++   } else if ((bytes & 2) || (align == 2)) {
++      bit_size = 16;
++   } else if (bit_size >= 32) {
++      bit_size = 32;
++   }
++
++   uint8_t num_components = MAX2(1, MIN2(bytes / (bit_size / 8), 4));
++   if (bit_size == 32 && align < 4)
++      num_components = 1;
++
++   return (nir_mem_access_size_align){
++      .num_components = num_components,
++      .bit_size = bit_size,
++      .align = bit_size / 8,
++      .shift = nir_mem_access_shift_method_scalar,
++   };
++}
++
+ void
+ tu_lower_nir(struct tu_device *dev,
+              nir_shader *nir,
+@@ -3295,6 +3331,20 @@ tu_lower_nir(struct tu_device *dev,
+    NIR_PASS(_, nir, nir_lower_explicit_io, nir_var_mem_ubo | nir_var_mem_ssbo,
+             nir_address_format_vec2_index_32bit_offset);
+ 
++   if (!dev->physical_device->info->props.storage_8bit ||
++       !dev->physical_device->info->props.storage_16bit) {
++      /* Emulate 8-bit/16-bit SSBO loads & stores before vectorization so all
++       * SSBO accesses target 32-bit R32_UINT descriptors without non-zero offset_shift.
++       */
++      nir_lower_mem_access_bit_sizes_options ssbo_options = {
++         .callback = tu_ssbo_mem_access_size_align,
++         .modes = nir_var_mem_ssbo,
++         .may_lower_unaligned_stores_to_atomics = true,
++         .cb_data = const_cast<struct fd_dev_info *>(dev->physical_device->info),
++      };
++      NIR_PASS(_, nir, nir_lower_mem_access_bit_sizes, &ssbo_options);
++   }
++
+    NIR_PASS(_, nir, nir_lower_explicit_io, nir_var_mem_global,
+             nir_address_format_64bit_global);
+ 

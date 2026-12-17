@@ -1,0 +1,45 @@
+diff --git a/bsd/sys/mount.h b/bsd/sys/mount.h
+index 097bcfb..48e2625 100644
+--- a/bsd/sys/mount.h
++++ b/bsd/sys/mount.h
+@@ -1279,6 +1279,7 @@ void    vfs_getnewfsid(struct mount *mp);
+  *  @return Mountpoint if found, else NULL.  Note unmounting mountpoints can be returned.
+  */
+ mount_t vfs_getvfs(fsid_t *fsid);
++mount_t vfs_getvfs_with_vfsops(fsid_t *fsid, const struct vfsops * const ops);
+ 
+ /*!
+  *  @function vfs_mountedon
+diff --git a/bsd/vfs/vfs_subr.c b/bsd/vfs/vfs_subr.c
+index 125d3ee..a1bbd77 100644
+--- a/bsd/vfs/vfs_subr.c
++++ b/bsd/vfs/vfs_subr.c
+@@ -1945,6 +1945,16 @@ vfs_getvfs(fsid_t *fsid)
+ 	return mount_list_lookupby_fsid(fsid, 0, 0);
+ }
+ 
++struct mount *
++vfs_getvfs_with_vfsops(fsid_t *fsid, const struct vfsops * const ops)
++{
++	mount_t mp = mount_list_lookupby_fsid(fsid, 0, 0);
++	if (mp != NULL && mp->mnt_op != ops) {
++		mp = NULL;
++	}
++	return mp;
++}
++
+ static struct mount *
+ vfs_getvfs_locked(fsid_t *fsid)
+ {
+diff --git a/config/BSDKernel.exports b/config/BSDKernel.exports
+index 9aa98ba..69ba025 100644
+--- a/config/BSDKernel.exports
++++ b/config/BSDKernel.exports
+@@ -673,6 +673,7 @@ _vfs_fsremove
+ _vfs_get_notify_attributes
+ _vfs_getnewfsid
+ _vfs_getvfs
++_vfs_getvfs_with_vfsops
+ _vfs_init_io_attributes
+ _vfs_ioattr
+ _vfs_isforce

@@ -1,0 +1,5 @@
+schema_version = 2
+
+[soc]
+name = "sdm845"
+description = "Qualcomm Snapdragon 845 (SDM845 / Napali), arm64"

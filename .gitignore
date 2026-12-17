@@ -1,0 +1,12 @@
+.cache/
+firmware/
+build/
+OUT/
+*.img
+*.simg
+*.o
+*.a
+*.tc
+*.bin
+__pycache__/
+.DS_Store

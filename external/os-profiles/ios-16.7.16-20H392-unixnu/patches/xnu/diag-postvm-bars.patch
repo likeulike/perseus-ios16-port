@@ -1,0 +1,52 @@
+diff --git a/osfmk/arm/arm_init.c b/osfmk/arm/arm_init.c
+index e26a1d7..27f850a 100644
+--- a/osfmk/arm/arm_init.c
++++ b/osfmk/arm/arm_init.c
+@@ -514,6 +514,9 @@ arm_init(
+ #endif  /* __ARM_PAN_AVAILABLE__ */
+ 
+ 	arm_vm_init(xmaxmem, args);
++	extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
++	vm_offset_t diag_fbk = ml_io_map(0x9d400000ULL, 0x1000000);
++	#define DIAG_KBAR(off, col) do { if (diag_fbk) { volatile uint32_t *_p = (volatile uint32_t *)(diag_fbk + (off)); for (uint32_t _i = 0; _i < 0x6000; _i++) _p[_i] = (col); __builtin_arm_dsb(DSB_SY); } } while (0)
+ 
+ 	if (debug_boot_arg) {
+ 		patch_low_glo();
+@@ -527,7 +530,9 @@ arm_init(
+ 
+ 	/* Setup debugging output. */
+ 	const unsigned int serial_exists = serial_init();
++	DIAG_KBAR(0x800000, 0xffff0000); /* A RED: serial_init */
+ 	kernel_startup_initialize_upto(STARTUP_SUB_KPRINTF);
++	DIAG_KBAR(0x820000, 0xffff8000); /* B ORANGE: kprintf */
+ 	kprintf("kprintf initialized\n");
+ 
+ 	serialmode = 0;
+@@ -569,9 +574,11 @@ arm_init(
+ 		disableConsoleOutput = FALSE;     /* Allow printfs to happen */
+ 	}
+ 	PE_create_console();
++	DIAG_KBAR(0x840000, 0xffffff00); /* C YELLOW: PE_create_console */
+ 
+ 	/* setup console output */
+ 	PE_init_printf(FALSE);
++	DIAG_KBAR(0x860000, 0xff00ff00); /* D GREEN: PE_init_printf */
+ 
+ #if __arm64__
+ #if DEBUG
+@@ -582,6 +589,7 @@ arm_init(
+ 	cpu_machine_idle_init(TRUE);
+ 
+ 	PE_init_platform(TRUE, &BootCpuData);
++	DIAG_KBAR(0x880000, 0xff00ffff); /* E CYAN: PE_init_platform(TRUE) */
+ 
+ #if __arm64__
+ 	extern bool cpu_config_correct;
+@@ -647,6 +655,7 @@ arm_init(
+ 	 * against string vulnerabilities
+ 	 */
+ 	__stack_chk_guard &= ~(0xFFULL << 8);
++	DIAG_KBAR(0x8a0000, 0xffffffff); /* F WHITE: before machine_startup */
+ 	machine_startup(args);
+ }
+ 

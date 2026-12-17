@@ -1,0 +1,33 @@
+{
+  "unixnu": {
+    "url": "https://github.com/UniXNU/UniXNU.git",
+    "commit": "46e733132a52b16fb92f12802cfbe244814e6f2b"
+  },
+  "submodules": {
+    "drivers/ArmCpu": "7620b6517dd101e13467d1bf7eb27602ea6b2d2a",
+    "drivers/DarwinBoot": "59fcf5d493a579d1a8a81b758a06686ff23f3910",
+    "drivers/GopFramebuffer": "2bb3503f0d6206a14011abe5104448e82700f19d",
+    "kits/XnuPrelink": "cece654a0d2eb258acd6ec0d221ff0ccf7a47b64"
+  },
+  "uefi": {
+    "url": "https://github.com/Project-Silicium/Mu-Silicium.git",
+    "commit": "08427148f2f344615b0106922aefdfaea6f1269c"
+  },
+  "ipsw": {
+    "build": "20H392",
+    "version": "16.7.16",
+    "product": "iPhone10,3",
+    "url": "https://updates.cdn-apple.com/2025FallFCS/fullrestores/122-77006/1158E502-D76D-4226-AA06-ED5E30CD1111/iPhone10,3,iPhone10,6_16.7.16_20H392_Restore.ipsw",
+    "os_volume_uuid": "DADD93F8-DBBF-4B17-A1DF-0F11E64172F7",
+    "systemos_volume_uuid": "96096B28-B6DC-4BC7-9D3A-2632A0FE53F1"
+  },
+  "firmware_sha256": {
+    "a630_gmu.bin": "b07f90299ff2ae33948fcfd6ed67f53fbd287b5bf85ff2d43db11d4d32c1621f",
+    "a630_sqe.fw": "34edacb6fdedfbfc07ed5cd1d29b0b57a3543ef5be6ab34a43bd64686826fa1e",
+    "a630_zap.b00": "b2975f6a4c28a98197c1d694f6e275e71b23ec7e31e32ff5d1f83fdb80a94282",
+    "a630_zap.b01": "6f5eb3e6bebb644cf4ace6394a6a79aacb2224e15261b18623b33e700f974dd",
+    "a630_zap.b02": "519b5538809f54ee566246b0520746a8ea82ca9384ea6bddb0b0e0d3c2de520c",
+    "a630_zap.elf": "a30a4c2d5fac6d37a43a15a1626fe56f5cc6102789753ad0cdf7f947a76c4972",
+    "a630_zap.mdt": "90a9093aa31d9bbda732eb8fc12188be98727f417a0ea7dc0eaa2dd995b5faa3"
+  }
+}

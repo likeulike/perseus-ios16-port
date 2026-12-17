@@ -1,0 +1,4 @@
+[[source]]
+name = "sdm845"
+kind = "soc"
+local = "../UniXNU-sdm845-common"

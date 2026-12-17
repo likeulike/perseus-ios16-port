@@ -1,0 +1,40 @@
+diff --git a/ArmCpu.cpp b/ArmCpu.cpp
+index 8e4db55..3253fb1 100644
+--- a/ArmCpu.cpp
++++ b/ArmCpu.cpp
+@@ -62,7 +62,7 @@ volatile struct armcpu_sleep_stats armcpu_sleep_stats;
+ volatile int32_t armcpu_sleep_last_cpu_off_rc = 0;
+ }
+ // The board XNU patch's hook in ml_arm_sleep (osfmk/arm64/cpu.c): called on each core on its way to sleep, the boot core last.
+-extern "C" void (*arm64_platform_sleep_hook) (boolean_t boot_cpu) __attribute__((weak_import));
++extern "C" __attribute__((weak)) void (*arm64_platform_sleep_hook) (boolean_t boot_cpu) = nullptr;
+ extern "C" void ml_arm_sleep (void) __attribute__ ((noreturn));
+ extern "C" boolean_t ml_is_quiescing (void);
+ 
+@@ -107,7 +107,7 @@ static bool gSleepEnabled = false;                         // platform-sleep=1
+ static bool gSleepHvc = false;                             // the PSCI conduit, from /psci
+ static uint32_t gSleepWakeAfterS = 0;                      // platform-sleep-wake-after=<seconds>; 0 none
+ static const struct armcpu_sleep_board *volatile gSleepBoard = nullptr;
+-static const uint32_t kVirtualTimerPpi = 27;
++static const uint32_t kVirtualTimerPpi = 19;
+ static bool psciConduit (bool *hvc);
+ static void armcpuPlatformSleep (boolean_t bootCpu);
+ 
+@@ -157,7 +157,7 @@ public:
+ OSDefineMetaClassAndStructors (ArmCpu, IOCPU)
+ 
+ // Redistributor ISENABLER0: the kernel's SGI 0 and virtual timer PPI 27.
+-static const uint32_t kSgiPpiEnable = 1U | (1U << 27);
++static const uint32_t kSgiPpiEnable = 1U | (1U << 19);
+ 
+ static const uint32_t kIpiSpiBase = 1008;   // INTIDs 1008..1015 stand for 'IPI to logical core 0..7'
+ 
+@@ -864,7 +864,7 @@ void ArmCpu::interrupt (void)
+     // Only an interrupt that never stops coming (a level line nobody clears) is a fault: a million in one drain.
+     ++drained;
+     if(diagnosePower && drained>1000000)panic("ArmCpu: IRQ drain exceeds 1000000 id=%llx timer=%llu IPI=%llu",id,armcpu_timer_interrupts,armcpu_ipi_interrupts);
+-    if ((id & 0xffffff) == 27) {
++    if ((id & 0xffffff) == 19) {
+       armcpu_timer_interrupts = armcpu_timer_interrupts + 1;
+       armcpu_core_timer[logicalId & 7] = armcpu_core_timer[logicalId & 7] + 1;
+       timerTaken (core, core.wakeOpen != 0);

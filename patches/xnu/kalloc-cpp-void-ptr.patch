@@ -1,0 +1,42 @@
+diff --git a/bsd/nfs/nfs_serv.c b/bsd/nfs/nfs_serv.c
+--- a/bsd/nfs/nfs_serv.c
++++ b/bsd/nfs/nfs_serv.c
+@@ -770,7 +770,7 @@ nfsrv_readlink(
+ 	mbuf_t mpath, mp;
+ 	uio_t auio = NULL;
+ 	UIO_STACKBUF(uio_buf, 4);
+-	char *uio_bufp = &uio_buf[0];
++	char *uio_bufp = (char *)&uio_buf[0];
+ 	int uio_buflen = UIO_SIZEOF(4);
+ 
+ 	error = 0;
+diff --git a/osfmk/kern/kalloc.h b/osfmk/kern/kalloc.h
+--- a/osfmk/kern/kalloc.h
++++ b/osfmk/kern/kalloc.h
+@@ -821,11 +821,24 @@ __options_decl(kt_granule_t, uint32_t, {
+  * @param ptr           the pointer whose type needs to be checked.
+  * @param type          the type which the pointer will be checked against.
+  */
++#ifdef __cplusplus
++extern "C++" {
++template <typename _T> struct __kalloc_pointee { using type = _T; };
++template <typename _T> struct __kalloc_pointee<_T *> { using type = _T; };
++template <typename _T> struct __kalloc_pointee<_T * const> { using type = _T; };
++template <typename _T> struct __kalloc_pointee<_T * &> { using type = _T; };
++template <typename _T> struct __kalloc_pointee<_T * const &> { using type = _T; };
++template <typename _T> struct __kalloc_pointee<_T * volatile &> { using type = _T; };
++}
++#define __kalloc_pointee_t(ptr) typename __kalloc_pointee<decltype(ptr)>::type
++#else
++#define __kalloc_pointee_t(ptr) __typeof__(*(ptr))
++#endif
+ #define KALLOC_TYPE_IS_COMPATIBLE_PTR(ptr, type)                   \
+ 	_Pragma("clang diagnostic push")                               \
+ 	_Pragma("clang diagnostic ignored \"-Wvoid-ptr-dereference\"") \
+-	(__builtin_xnu_types_compatible(__typeof__(*(ptr)), type) ||   \
+-	    __builtin_xnu_types_compatible(__typeof__(*(ptr)), void))  \
++	(__builtin_xnu_types_compatible(__kalloc_pointee_t(ptr), type) ||   \
++	    __builtin_xnu_types_compatible(__kalloc_pointee_t(ptr), void))  \
+ 	_Pragma("clang diagnostic pop")
+ 
+ #define KALLOC_TYPE_ASSERT_COMPATIBLE_POINTER(ptr, type) \

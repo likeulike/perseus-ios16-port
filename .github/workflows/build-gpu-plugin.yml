@@ -1,0 +1,948 @@
+name: build-gpu-plugin-ios16
+
+# Cross-compile Mesa Turnip (libvulkan_freedreno.dylib) + Metal2Vulkan bridge +
+# NativeAdrenoMetal.bundle + adrenoprobed for iOS 16.7.16 (20H392, arm64) on macos-26.
+on:
+  push:
+    branches: [main, master]
+    paths:
+      - '.github/workflows/build-gpu-plugin.yml'
+      - 'package/PerseusAdreno*'
+      - 'patches/mesa/*.patch'
+  workflow_dispatch:
+    inputs:
+      ios_deployment_target:
+        description: "iPhoneOS deployment target (e.g. 16.7)"
+        required: true
+        default: "16.7"
+      unixnu_ref:
+        description: "UniXNU git ref / commit SHA"
+        required: true
+        default: "46e733132a52b16fb92f12802cfbe244814e6f2b"
+      xcode:
+        description: "Optional Xcode version (/Applications/Xcode_<ver>.app), empty for runner default"
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-gpu-plugin-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  HOMEBREW_NO_AUTO_UPDATE: 1
+  HOMEBREW_NO_INSTALL_CLEANUP: 1
+  HOMEBREW_NO_ENV_HINTS: 1
+  DEVELOPER_DIR: ${{ inputs.xcode && format('/Applications/Xcode_{0}.app/Contents/Developer', inputs.xcode) || '/Applications/Xcode.app/Contents/Developer' }}
+  IOS_TARGET: ${{ inputs.ios_deployment_target || '16.7' }}
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  build-gpu-plugin:
+    runs-on: macos-15-intel
+    timeout-minutes: 120
+    steps:
+      - name: Check out UniXNU-perseus
+        uses: actions/checkout@v4
+        with:
+          path: perseus
+
+      - name: Check out UniXNU (with Adreno740 / AdrenoMetal / mesa patches)
+        uses: actions/checkout@v4
+        with:
+          repository: UniXNU/UniXNU
+          ref: ${{ inputs.unixnu_ref || '46e733132a52b16fb92f12802cfbe244814e6f2b' }}
+          path: UniXNU
+          submodules: recursive
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Install host build tools and Rust 1.98.0 (aarch64-apple-ios)
+        run: |
+          mkdir -p "$HOME/mamba" "$HOME/tools"
+          curl -fsSL https://micro.mamba.pm/api/micromamba/osx-64/latest | tar -xj -C "$HOME/mamba" bin/micromamba
+          "$HOME/mamba/bin/micromamba" create -y -p "$HOME/tools" -c conda-forge \
+            "llvm-tools>=21,<24" ninja glslang shaderc spirv-tools bison
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --no-modify-path --default-toolchain none
+          {
+            echo "$HOME/.cargo/bin"
+            echo "$HOME/tools/bin"
+          } >> "$GITHUB_PATH"
+          export PATH="$HOME/.cargo/bin:$HOME/tools/bin:$PATH"
+          rustup toolchain install 1.98.0 --profile minimal --component rust-src
+          rustup target add aarch64-apple-ios --toolchain 1.98.0
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+          glslangValidator --version || true
+          bison --version | head -n 1
+          llvm-as --version | head -n 2
+          which llvm-as llvm-objcopy ninja glslangValidator glslc spirv-val bison rustup cargo clang
+
+      - name: Fetch pinned Metal2Vulkan translator and Mesa source
+        working-directory: UniXNU
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          python3 - <<'PY'
+          import json, pathlib, subprocess
+
+          root = pathlib.Path('.').resolve()
+          tpin = json.loads((root / 'scripts/data/gpu-metal-vulkan-inputs.json').read_text())['translator']
+          m2v = root / '.cache/gpu-reference/metal2vulkan'
+          m2v.parent.mkdir(parents=True, exist_ok=True)
+          if not (m2v / '.git').exists():
+              subprocess.run(['git', 'init', str(m2v)], check=True)
+              subprocess.run(['git', '-C', str(m2v), 'remote', 'add', 'origin', tpin['repository']], check=True)
+          subprocess.run(['git', '-C', str(m2v), 'fetch', '--depth', '1', 'origin', tpin['commit']], check=True)
+          subprocess.run(['git', '-C', str(m2v), 'checkout', '--force', tpin['commit']], check=True)
+
+          mpins = json.loads((root / 'scripts/data/adreno-compiler-inputs.json').read_text())
+          mesa = root / '.cache/mesa-work'
+          mesa.parent.mkdir(parents=True, exist_ok=True)
+          if not (mesa / '.git').exists():
+              subprocess.run(['git', 'init', str(mesa)], check=True)
+              subprocess.run(['git', '-C', str(mesa), 'remote', 'add', 'origin', mpins['mesa']['mirror']], check=True)
+          subprocess.run(['git', '-C', str(mesa), 'fetch', '--depth', '1', 'origin', mpins['mesa']['commit']], check=True)
+          subprocess.run(['git', '-C', str(mesa), 'checkout', '--force', mpins['mesa']['commit']], check=True)
+          subprocess.run(['git', '-C', str(mesa), 'config', 'user.name', 'ci'], check=True)
+          subprocess.run(['git', '-C', str(mesa), 'config', 'user.email', 'ci@localhost'], check=True)
+          for patch in mpins['patches']:
+              subprocess.run(['git', '-C', str(mesa), 'apply', str(root / patch)], check=True)
+          perseus_mesa_patches = sorted((pathlib.Path('../perseus/patches/mesa')).glob('*.patch'))
+          for patch in perseus_mesa_patches:
+              print('Applying perseus mesa patch:', patch)
+              dst = root / 'patches/mesa' / patch.name
+              dst.write_bytes(patch.read_bytes())
+              subprocess.run(['git', '-C', str(mesa), 'apply', str(dst)], check=True)
+              rel = f'patches/mesa/{patch.name}'
+              if rel not in mpins['patches']:
+                  mpins['patches'].append(rel)
+          if perseus_mesa_patches:
+              (root / 'scripts/data/adreno-compiler-inputs.json').write_text(json.dumps(mpins, indent=2) + '\n')
+          PY
+
+      - name: Set up Mesa Python venv and patch deployment target for iOS ${{ env.IOS_TARGET }}
+        working-directory: UniXNU
+        run: |
+          python3 -m venv .cache/mesa-venv
+          .cache/mesa-venv/bin/python -m pip install --upgrade pip
+          .cache/mesa-venv/bin/python -m pip install -r scripts/requirements-adreno-compiler.txt
+          python3 - <<'PY'
+          import os, pathlib
+
+          ios_ver = os.environ['IOS_TARGET']
+          edits = {
+              'scripts/build-turnip-darwin.py': [
+                  ("'arm64-apple-ios17.0'", f"'arm64-apple-ios{ios_ver}'"),
+                  ("'%s = %r\\n' % (k, flags)",
+                   "'%s = %r\\n' % (k, flags + (['-Wl,-fixup_chains'] if 'link' in k else []))"),
+              ],
+              'scripts/build-adreno-metal-bridge.py': [
+                  ("IPHONEOS_DEPLOYMENT_TARGET='27.0' if args.target == 'ios27' else '17.0'",
+                   f"IPHONEOS_DEPLOYMENT_TARGET='27.0' if args.target == 'ios27' else '{ios_ver}'"),
+              ],
+              'scripts/build-adreno-metal-plugin.py': [
+                  ("'ios': 'arm64-apple-ios17.0'", f"'ios': 'arm64-apple-ios{ios_ver}'"),
+                  ("'-Wall', '-Wextra', '-Werror',",
+                   "'-Wall', '-Wextra', '-Werror', '-Wno-unguarded-availability-new',"),
+                  ("'MinimumOSVersion': '27.0' if IOS27 else '17.0'",
+                   f"'MinimumOSVersion': '27.0' if IOS27 else '{ios_ver}'"),
+              ],
+              'scripts/macho-self-bind-weak-imports.py': [
+                  ("if fixups is None:\n    sys.exit(path + ': no chained fixups')",
+                   "if fixups is None:\n    print(path + ': no chained fixups; leaving weak imports unchanged')\n    sys.exit(0)"),
+              ],
+              'drivers/AdrenoMetal/NativeBridgeMetalFrontend.mm': [
+                  ('if(!base || class_getInstanceSize(base)!=536){NBLOG(@"native-metal: unexpected _MTLDevice ABI");return nil;}',
+                   'if(!base){NBLOG(@"native-metal: no _MTLDevice");return nil;}'),
+                  ('if(!cls || class_getInstanceSize(cls)!=16 || !self.eventPort) {',
+                   'if(!cls || !self.eventPort) {'),
+                  ('@implementation NBFunction\n- (NSArray *)stageInputAttributes {',
+                   '@interface NBReturnType : MTLType\n'
+                   '@end\n'
+                   '@implementation NBReturnType\n'
+                   '- (MTLDataType)dataType {return MTLDataTypeNone;}\n'
+                   '@end\n'
+                   '@implementation NBFunction\n'
+                   '- (NSArray *)stageInputAttributes {'),
+                  ('- (MTLFunctionOptions)options {return MTLFunctionOptionNone;}\n'
+                   '- (MTLPatchType)patchType {return _handle?(MTLPatchType)nmb_function_patch_type(_handle):MTLPatchTypeNone;}\n'
+                   '- (NSInteger)patchControlPointCount {return _handle?(NSInteger)nmb_function_patch_control_point_count(_handle):0;}\n'
+                   '@end',
+                   '- (MTLFunctionOptions)options {return MTLFunctionOptionNone;}\n'
+                   '- (MTLPatchType)patchType {return _handle?(MTLPatchType)nmb_function_patch_type(_handle):MTLPatchTypeNone;}\n'
+                   '- (NSInteger)patchControlPointCount {return _handle?(NSInteger)nmb_function_patch_control_point_count(_handle):0;}\n'
+                   '- (NSArray *)arguments {return @[];}\n'
+                   '- (MTLType *)returnType {return [NBReturnType new];}\n'
+                   '@end'),
+                  ('- (id<MTLFunction>)newFunctionWithName:(NSString *)name constantValues:(MTLFunctionConstantValues *)values error:(NSError **)error {\n'
+                   ' return [self nb_newFunctionWithName:name constantValues:values zeroRest:NO error:error];\n'
+                   '}',
+                   '- (id<MTLFunction>)newFunctionWithName:(NSString *)name constantValues:(MTLFunctionConstantValues *)values error:(NSError **)error {\n'
+                   ' return [self nb_newFunctionWithName:name constantValues:values zeroRest:NO error:error];\n'
+                   '}\n'
+                   '- (id<MTLFunction>)newFunctionWithName:(NSString *)name constantValues:(MTLFunctionConstantValues *)values\n'
+                   '                       pipelineLibrary:(id)pipelineLibrary error:(NSError **)error {\n'
+                   ' (void)pipelineLibrary;\n'
+                   ' return [self newFunctionWithName:name constantValues:values error:error];\n'
+                   '}\n'
+                   '- (void)newFunctionWithName:(NSString *)name constantValues:(MTLFunctionConstantValues *)values\n'
+                   '            pipelineLibrary:(id)pipelineLibrary completionHandler:(void (^)(id<MTLFunction>,NSError *))handler {\n'
+                   ' (void)pipelineLibrary;\n'
+                   ' [self newFunctionWithName:name constantValues:values completionHandler:handler];\n'
+                   '}\n'
+                   '- (id<MTLFunction>)newFunctionWithName:(NSString *)name constantValues:(MTLFunctionConstantValues *)values\n'
+                   '                         functionCache:(id)functionCache error:(NSError **)error {\n'
+                   ' (void)functionCache;\n'
+                   ' return [self newFunctionWithName:name constantValues:values error:error];\n'
+                   '}\n'
+                   '- (id<MTLFunction>)newFunctionWithName:(NSString *)name constantValues:(MTLFunctionConstantValues *)values\n'
+                   '                         functionCache:(id)functionCache specializedName:(NSString *)specializedName error:(NSError **)error {\n'
+                   ' (void)functionCache;\n'
+                   ' NBFunction *fn=(NBFunction *)[self newFunctionWithName:name constantValues:values error:error];\n'
+                   ' if(fn && specializedName){if(fn.handle && !nmb_function_set_specialized_name(fn.handle,specializedName.UTF8String)){if(error)*error=nbError(lastError());return nil;}fn.name=specializedName;}\n'
+                   ' return (id<MTLFunction>)fn;\n'
+                   '}\n'
+                   '- (void)newFunctionWithName:(NSString *)name constantValues:(MTLFunctionConstantValues *)values\n'
+                   '              functionCache:(id)functionCache specializedName:(NSString *)specializedName\n'
+                   '          completionHandler:(void (^)(id<MTLFunction>,NSError *))handler {\n'
+                   ' NSError *err=nil;\n'
+                   ' id<MTLFunction> fn=[self newFunctionWithName:name constantValues:values functionCache:functionCache specializedName:specializedName error:&err];\n'
+                   ' if(handler)handler(fn,err);\n'
+                   '}'),
+                  ('static bool isPvrtc(uint64_t format) {return format>=160 && format<=167;}',
+                   'static bool isPvrtc(uint64_t format) {return format>=160 && format<=167;}\n'
+                   'static bool isXr10Format(uint64_t format) {return format>=550 && format<=555;}\n'
+                   'static uint64_t mapXr10Format(uint64_t format) {\n'
+                   ' if(format==550 || format==554)return MTLPixelFormatBGRA8Unorm;\n'
+                   ' if(format==551 || format==555)return MTLPixelFormatBGRA8Unorm_sRGB;\n'
+                   ' if(format==552 || format==553)return MTLPixelFormatRGBA16Float;\n'
+                   ' return format;\n'
+                   '}\n'
+                   'static void promoteXr10Texture(NmbTextureDescriptor *desc) {\n'
+                   ' if(!desc || !isXr10Format(desc->format))return;\n'
+                   ' desc->format=mapXr10Format(desc->format);\n'
+                   '}'),
+                  ('  p->colors[i]={(uint64_t)a.pixelFormat,(uint64_t)a.writeMask,(uint64_t)a.blendingEnabled,(uint64_t)a.sourceRGBBlendFactor,(uint64_t)a.destinationRGBBlendFactor,\n'
+                   '      (uint64_t)a.rgbBlendOperation,(uint64_t)a.sourceAlphaBlendFactor,(uint64_t)a.destinationAlphaBlendFactor,(uint64_t)a.alphaBlendOperation};',
+                   '  uint64_t fmt=(uint64_t)a.pixelFormat;\n'
+                   '  if(isXr10Format(fmt))fmt=mapXr10Format(fmt);\n'
+                   '  p->colors[i]={fmt,(uint64_t)a.writeMask,(uint64_t)a.blendingEnabled,(uint64_t)a.sourceRGBBlendFactor,(uint64_t)a.destinationRGBBlendFactor,\n'
+                   '      (uint64_t)a.rgbBlendOperation,(uint64_t)a.sourceAlphaBlendFactor,(uint64_t)a.destinationAlphaBlendFactor,(uint64_t)a.alphaBlendOperation};'),
+                  (' for(unsigned i=0;i<8;i++)p.formats[i]=d.colorAttachments[i].pixelFormat;',
+                   ' for(unsigned i=0;i<8;i++){uint64_t fmt=(uint64_t)d.colorAttachments[i].pixelFormat;p.formats[i]=isXr10Format(fmt)?mapXr10Format(fmt):fmt;}'),
+                  (' NmbTextureDescriptor descriptor;if(!textureDescriptor(d,&descriptor))return nil;\n'
+                   ' NmbTexture *handle=nmb_heap_new_texture(_handle,&descriptor,offset);',
+                   ' NmbTextureDescriptor descriptor;if(!textureDescriptor(d,&descriptor))return nil;\n'
+                   ' if(offset==UINT64_MAX)promoteXr10Texture(&descriptor);\n'
+                   ' NmbTexture *handle=nmb_heap_new_texture(_handle,&descriptor,offset);'),
+                  ('- (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)d {\n'
+                   ' NmbTextureDescriptor descriptor;if(!textureDescriptor(d,&descriptor))return nil;',
+                   '- (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)d {\n'
+                   ' NmbTextureDescriptor descriptor;if(!textureDescriptor(d,&descriptor))return nil;\n'
+                   ' promoteXr10Texture(&descriptor);'),
+                  (' NBTexture *texture=planes>=2?textureOnSurface(buffer,d,surface,plane,start-(uintptr_t)base,row):textureOnBuffer(buffer,d,start-(uintptr_t)base,row,true);',
+                   ' MTLTextureDescriptor *surfDesc=d;\n'
+                   ' const uint64_t pf=(uint64_t)d.pixelFormat;\n'
+                   ' if(isXr10Format(pf)) {\n'
+                   '  surfDesc=[d copy];\n'
+                   '  surfDesc.pixelFormat=(MTLPixelFormat)mapXr10Format(pf);\n'
+                   ' }\n'
+                   ' const bool useBuffer=(planes<2) || isXr10Format(pf);\n'
+                   ' NBTexture *texture=useBuffer?textureOnBuffer(buffer,surfDesc,start-(uintptr_t)base,row,true):textureOnSurface(buffer,d,surface,plane,start-(uintptr_t)base,row);'),
+                  ('  NSString *why=[NSString stringWithFormat:@"%@ | frag %@ linked %lu stitched %u/%u compiler %s",lastError(),d.fragmentFunction.name,',
+                   '  MTLRenderPipelineColorAttachmentDescriptor *c0=d.colorAttachments[0];\n'
+                   '  NSString *why=[NSString stringWithFormat:@"c0=f%lu%s %@ | frag %@ linked %lu stitched %u/%u compiler %s",(unsigned long)c0.pixelFormat,c0.blendingEnabled?"b":"",lastError(),d.fragmentFunction.name,'),
+                  ('   if(native_bridge_metal_problem_hook)native_bridge_metal_problem_hook(gFirstProblem);',
+                   '   if(native_bridge_metal_problem_hook)native_bridge_metal_problem_hook(what.UTF8String?:gFirstProblem);'),
+              ],
+              'drivers/AdrenoMetal/NativeAdrenoMetalPlugin.mm': [
+                  ('        char shown[48];\n'
+                   '        const size_t length = strlen(detail);\n'
+                   '        if (length <= 46) strlcpy(shown, detail, sizeof shown);\n'
+                   '        else snprintf(shown, sizeof shown, "%.18s~%s", detail, detail + length - 27);\n'
+                   '        char text[64];\n'
+                   '        snprintf(text, sizeof text, "%.14s %s", step, shown);\n'
+                   '        streamText(*gpu, text);\n'
+                   '        // A refusal\'s text is what says why a client ends (iconservicesagent\'s pipeline refusal showed 18 characters of it): the rest of it\n'
+                   '        // follows in rows of its own, up to six, each 46 characters.\n'
+                   '        if (!strcmp(step, "problem") && length > 46)\n'
+                   '            for (unsigned part = 1, at = 46; part <= 6 && at < length; ++part, at += 46) {\n'
+                   '                // The log keeps the latest text row only: each part follows the one before it by 4 s so a sample catches every one.\n'
+                   '                std::string row = "problem" + std::to_string(part) + " " + std::string(detail + at).substr(0, 46);\n'
+                   '                auto *target = gpu;\n'
+                   '                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, int64_t(part) * 4 * NSEC_PER_SEC),\n'
+                   '                               dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{streamText(*target, row.c_str());});\n'
+                   '            }',
+                   '        const size_t length = strlen(detail);\n'
+                   '        char text[96];\n'
+                   '        snprintf(text, sizeof text, "%.14s %.76s", step, detail);\n'
+                   '        streamText(*gpu, text); gpu->mark(0x7ffdu);\n'
+                   '        for (unsigned part = 1, at = 76; part <= 4 && at < length; ++part, at += 76) {\n'
+                   '            snprintf(text, sizeof text, "%.10s%u %.76s", step, part, detail + at);\n'
+                   '            streamText(*gpu, text); gpu->mark(0x7ffdu);\n'
+                   '        }'),
+                  ('            snprintf(text, sizeof text, "PUB no device: %.40s", nmb_last_error());\n'
+                   '            streamText(*gpu, text);',
+                   '            snprintf(text, sizeof text, "PUB no device: %.40s", nmb_last_error());\n'
+                   '            streamText(*gpu, text); gpu->mark(0x7ffdu);'),
+                  ('        static const unsigned order[] = {6, 5, 4, 0, 1, 2, 3};',
+                   '        gClientPort = port;\n'
+                   '        native_bridge_metal_problem_hook = [](const char *problem) {clientFailure(gClientPort, "problem", problem);};\n'
+                   '        static const unsigned order[] = {6, 5, 4, 0, 1, 2, 3};'),
+              ],
+              'drivers/AdrenoMetal/shaders/scanout_convert.ll': [
+                  ('define void @scanout_convert(ptr addrspace(1) noundef readonly "air-buffer-no-alias" %src, ptr addrspace(1) noundef "air-buffer-no-alias" %dst, ptr addrspace(1) noundef readonly "air-buffer-no-alias" %table, ptr addrspace(2) noundef readonly align 16 dereferenceable(16) "air-buffer-no-alias" %p, <2 x i32> noundef %gid) local_unnamed_addr #0 {\n'
+                   'entry:\n'
+                   '  %w = load i32, ptr addrspace(2) %p, align 16\n'
+                   '  %ph = getelementptr inbounds i32, ptr addrspace(2) %p, i64 1\n'
+                   '  %h = load i32, ptr addrspace(2) %ph, align 4\n'
+                   '  %pss = getelementptr inbounds i32, ptr addrspace(2) %p, i64 2\n'
+                   '  %ss = load i32, ptr addrspace(2) %pss, align 8\n'
+                   '  %pds = getelementptr inbounds i32, ptr addrspace(2) %p, i64 3\n'
+                   '  %ds = load i32, ptr addrspace(2) %pds, align 4\n'
+                   '  %x = extractelement <2 x i32> %gid, i64 0\n'
+                   '  %y = extractelement <2 x i32> %gid, i64 1\n'
+                   '  %inx = icmp ult i32 %x, %w\n'
+                   '  %iny = icmp ult i32 %y, %h\n'
+                   '  %in = and i1 %inx, %iny\n'
+                   '  br i1 %in, label %body, label %done\n'
+                   '\n'
+                   'body:\n'
+                   '  %x64 = zext i32 %x to i64\n'
+                   '  %y64 = zext i32 %y to i64\n'
+                   '  %ss64 = zext i32 %ss to i64\n'
+                   '  %srow = mul i64 %y64, %ss64\n'
+                   '  %x2 = shl i64 %x64, 1\n'
+                   '  %si = add i64 %srow, %x2\n'
+                   '  %sp = getelementptr inbounds i32, ptr addrspace(1) %src, i64 %si\n'
+                   '  %lo = load i32, ptr addrspace(1) %sp, align 4\n'
+                   '  %si1 = add i64 %si, 1\n'
+                   '  %sp1 = getelementptr inbounds i32, ptr addrspace(1) %src, i64 %si1\n'
+                   '  %hi = load i32, ptr addrspace(1) %sp1, align 4\n'
+                   '  %r = and i32 %lo, 65535\n'
+                   '  %g = lshr i32 %lo, 16\n'
+                   '  %b = and i32 %hi, 65535\n'
+                   '  %r64 = zext i32 %r to i64\n'
+                   '  %g64 = zext i32 %g to i64\n'
+                   '  %b64 = zext i32 %b to i64\n'
+                   '  %rp = getelementptr inbounds i32, ptr addrspace(1) %table, i64 %r64\n'
+                   '  %gp = getelementptr inbounds i32, ptr addrspace(1) %table, i64 %g64\n'
+                   '  %bp = getelementptr inbounds i32, ptr addrspace(1) %table, i64 %b64\n'
+                   '  %rv = load i32, ptr addrspace(1) %rp, align 4\n'
+                   '  %gv = load i32, ptr addrspace(1) %gp, align 4\n'
+                   '  %bv = load i32, ptr addrspace(1) %bp, align 4\n'
+                   '  %rs = shl i32 %rv, 16\n'
+                   '  %gs = shl i32 %gv, 8\n'
+                   '  %rg = or i32 %rs, %gs\n'
+                   '  %rgb = or i32 %rg, %bv\n'
+                   '  %px = or i32 %rgb, -16777216\n'
+                   '  %ds64 = zext i32 %ds to i64\n'
+                   '  %drow = mul i64 %y64, %ds64\n'
+                   '  %di = add i64 %drow, %x64\n'
+                   '  %dp = getelementptr inbounds i32, ptr addrspace(1) %dst, i64 %di\n'
+                   '  store i32 %px, ptr addrspace(1) %dp, align 4\n'
+                   '  br label %done\n'
+                   '\n'
+                   'done:\n'
+                   '  ret void\n'
+                   '}',
+                   'define void @scanout_convert(ptr addrspace(1) noundef readonly "air-buffer-no-alias" %src, ptr addrspace(1) noundef "air-buffer-no-alias" %dst, ptr addrspace(1) noundef readonly "air-buffer-no-alias" %table, ptr addrspace(2) noundef readonly align 16 dereferenceable(16) "air-buffer-no-alias" %p, <2 x i32> noundef %gid) local_unnamed_addr #0 {\n'
+                   'entry:\n'
+                   '  %pw = load i32, ptr addrspace(2) %p, align 16\n'
+                   '  %ph = getelementptr inbounds i32, ptr addrspace(2) %p, i64 1\n'
+                   '  %phv = load i32, ptr addrspace(2) %ph, align 4\n'
+                   '  %pss = getelementptr inbounds i32, ptr addrspace(2) %p, i64 2\n'
+                   '  %ss = load i32, ptr addrspace(2) %pss, align 8\n'
+                   '  %pds = getelementptr inbounds i32, ptr addrspace(2) %p, i64 3\n'
+                   '  %ds = load i32, ptr addrspace(2) %pds, align 4\n'
+                   '  %w = and i32 %pw, 65535\n'
+                   '  %sw_raw = lshr i32 %pw, 16\n'
+                   '  %sw_z = icmp eq i32 %sw_raw, 0\n'
+                   '  %sw = select i1 %sw_z, i32 %w, i32 %sw_raw\n'
+                   '  %h = and i32 %phv, 65535\n'
+                   '  %sh_raw = lshr i32 %phv, 16\n'
+                   '  %sh_z = icmp eq i32 %sh_raw, 0\n'
+                   '  %sh = select i1 %sh_z, i32 %h, i32 %sh_raw\n'
+                   '  %x = extractelement <2 x i32> %gid, i64 0\n'
+                   '  %y = extractelement <2 x i32> %gid, i64 1\n'
+                   '  %inx = icmp ult i32 %x, %w\n'
+                   '  %iny = icmp ult i32 %y, %h\n'
+                   '  %in = and i1 %inx, %iny\n'
+                   '  br i1 %in, label %body, label %done\n'
+                   '\n'
+                   'body:\n'
+                   '  %x64 = zext i32 %x to i64\n'
+                   '  %y64 = zext i32 %y to i64\n'
+                   '  %ss64 = zext i32 %ss to i64\n'
+                   '  %same_w = icmp eq i32 %sw, %w\n'
+                   '  %same_h = icmp eq i32 %sh, %h\n'
+                   '  %same = and i1 %same_w, %same_h\n'
+                   '  br i1 %same, label %fast, label %scaled\n'
+                   '\n'
+                   'fast:\n'
+                   '  %fsrow = mul i64 %y64, %ss64\n'
+                   '  %fx2 = shl i64 %x64, 1\n'
+                   '  %fsi = add i64 %fsrow, %fx2\n'
+                   '  %fsp = getelementptr inbounds i32, ptr addrspace(1) %src, i64 %fsi\n'
+                   '  %flo = load i32, ptr addrspace(1) %fsp, align 4\n'
+                   '  %fsi1 = add i64 %fsi, 1\n'
+                   '  %fsp1 = getelementptr inbounds i32, ptr addrspace(1) %src, i64 %fsi1\n'
+                   '  %fhi = load i32, ptr addrspace(1) %fsp1, align 4\n'
+                   '  %fr = zext i32 %flo to i64\n'
+                   '  %fr_m = and i64 %fr, 65535\n'
+                   '  %fg = lshr i64 %fr, 16\n'
+                   '  %fb = zext i32 %fhi to i64\n'
+                   '  %fb_m = and i64 %fb, 65535\n'
+                   '  %frp = getelementptr inbounds i32, ptr addrspace(1) %table, i64 %fr_m\n'
+                   '  %fgp = getelementptr inbounds i32, ptr addrspace(1) %table, i64 %fg\n'
+                   '  %fbp = getelementptr inbounds i32, ptr addrspace(1) %table, i64 %fb_m\n'
+                   '  %frv = load i32, ptr addrspace(1) %frp, align 4\n'
+                   '  %fgv = load i32, ptr addrspace(1) %fgp, align 4\n'
+                   '  %fbv = load i32, ptr addrspace(1) %fbp, align 4\n'
+                   '  %frs = shl i32 %frv, 16\n'
+                   '  %fgs = shl i32 %fgv, 8\n'
+                   '  %frg = or i32 %frs, %fgs\n'
+                   '  %frgb = or i32 %frg, %fbv\n'
+                   '  %fpx = or i32 %frgb, -16777216\n'
+                   '  br label %store\n'
+                   '\n'
+                   'scaled:\n'
+                   '  %swf = uitofp i32 %sw to float\n'
+                   '  %wf = uitofp i32 %w to float\n'
+                   '  %shf = uitofp i32 %sh to float\n'
+                   '  %hf = uitofp i32 %h to float\n'
+                   '  %xf = uitofp i32 %x to float\n'
+                   '  %scale_x = fdiv float %swf, %wf\n'
+                   '  %scale_y = fdiv float %shf, %hf\n'
+                   '  %x05 = fadd float %xf, 5.000000e-01\n'
+                   '  %qx = fmul float %x05, %scale_x\n'
+                   '  %cx = fsub float %qx, 5.000000e-01\n'
+                   '  %cx_neg = fcmp olt float %cx, 0.000000e+00\n'
+                   '  %cx_lo = select i1 %cx_neg, float 0.000000e+00, float %cx\n'
+                   '  %swm1 = sub i32 %sw, 1\n'
+                   '  %swm1f = uitofp i32 %swm1 to float\n'
+                   '  %cx_hi = fcmp ogt float %cx_lo, %swm1f\n'
+                   '  %cx_cl = select i1 %cx_hi, float %swm1f, float %cx_lo\n'
+                   '  %axf = fmul float %cx_cl, 2.560000e+02\n'
+                   '  %ax = fptoui float %axf to i32\n'
+                   '  %sx0 = lshr i32 %ax, 8\n'
+                   '  %fx = and i32 %ax, 255\n'
+                   '  %sx0p1 = add i32 %sx0, 1\n'
+                   '  %sx1_lt = icmp ult i32 %sx0p1, %sw\n'
+                   '  %sx1 = select i1 %sx1_lt, i32 %sx0p1, i32 %swm1\n'
+                   '  %yf = uitofp i32 %y to float\n'
+                   '  %y05 = fadd float %yf, 5.000000e-01\n'
+                   '  %qy = fmul float %y05, %scale_y\n'
+                   '  %cy = fsub float %qy, 5.000000e-01\n'
+                   '  %cy_neg = fcmp olt float %cy, 0.000000e+00\n'
+                   '  %cy_lo = select i1 %cy_neg, float 0.000000e+00, float %cy\n'
+                   '  %shm1 = sub i32 %sh, 1\n'
+                   '  %shm1f = uitofp i32 %shm1 to float\n'
+                   '  %cy_hi = fcmp ogt float %cy_lo, %shm1f\n'
+                   '  %cy_cl = select i1 %cy_hi, float %shm1f, float %cy_lo\n'
+                   '  %ayf = fmul float %cy_cl, 2.560000e+02\n'
+                   '  %ay = fptoui float %ayf to i32\n'
+                   '  %sy0 = lshr i32 %ay, 8\n'
+                   '  %fy = and i32 %ay, 255\n'
+                   '  %sy0p1 = add i32 %sy0, 1\n'
+                   '  %sy1_lt = icmp ult i32 %sy0p1, %sh\n'
+                   '  %sy1 = select i1 %sy1_lt, i32 %sy0p1, i32 %shm1\n'
+                   '  %row0 = mul i32 %sy0, %ss\n'
+                   '  %row1 = mul i32 %sy1, %ss\n'
+                   '  %x02 = shl i32 %sx0, 1\n'
+                   '  %x12 = shl i32 %sx1, 1\n'
+                   '  %i00_32 = add i32 %row0, %x02\n'
+                   '  %i00 = zext i32 %i00_32 to i64\n'
+                   '  %p00a = getelementptr inbounds i32, ptr addrspace(1) %src, i64 %i00\n'
+                   '  %lo00 = load i32, ptr addrspace(1) %p00a, align 4\n'
+                   '  %i00_1 = add i64 %i00, 1\n'
+                   '  %p00b = getelementptr inbounds i32, ptr addrspace(1) %src, i64 %i00_1\n'
+                   '  %hi00 = load i32, ptr addrspace(1) %p00b, align 4\n'
+                   '  %r00i = and i32 %lo00, 65535\n'
+                   '  %g00i = lshr i32 %lo00, 16\n'
+                   '  %b00i = and i32 %hi00, 65535\n'
+                   '  %r00idx = zext i32 %r00i to i64\n'
+                   '  %g00idx = zext i32 %g00i to i64\n'
+                   '  %b00idx = zext i32 %b00i to i64\n'
+                   '  %r00p = getelementptr inbounds i32, ptr addrspace(1) %table, i64 %r00idx\n'
+                   '  %g00p = getelementptr inbounds i32, ptr addrspace(1) %table, i64 %g00idx\n'
+                   '  %b00p = getelementptr inbounds i32, ptr addrspace(1) %table, i64 %b00idx\n'
+                   '  %r00 = load i32, ptr addrspace(1) %r00p, align 4\n'
+                   '  %g00 = load i32, ptr addrspace(1) %g00p, align 4\n'
+                   '  %b00 = load i32, ptr addrspace(1) %b00p, align 4\n'
+                   '  %i10_32 = add i32 %row0, %x12\n'
+                   '  %i10 = zext i32 %i10_32 to i64\n'
+                   '  %p10a = getelementptr inbounds i32, ptr addrspace(1) %src, i64 %i10\n'
+                   '  %lo10 = load i32, ptr addrspace(1) %p10a, align 4\n'
+                   '  %i10_1 = add i64 %i10, 1\n'
+                   '  %p10b = getelementptr inbounds i32, ptr addrspace(1) %src, i64 %i10_1\n'
+                   '  %hi10 = load i32, ptr addrspace(1) %p10b, align 4\n'
+                   '  %r10i = and i32 %lo10, 65535\n'
+                   '  %g10i = lshr i32 %lo10, 16\n'
+                   '  %b10i = and i32 %hi10, 65535\n'
+                   '  %r10idx = zext i32 %r10i to i64\n'
+                   '  %g10idx = zext i32 %g10i to i64\n'
+                   '  %b10idx = zext i32 %b10i to i64\n'
+                   '  %r10p = getelementptr inbounds i32, ptr addrspace(1) %table, i64 %r10idx\n'
+                   '  %g10p = getelementptr inbounds i32, ptr addrspace(1) %table, i64 %g10idx\n'
+                   '  %b10p = getelementptr inbounds i32, ptr addrspace(1) %table, i64 %b10idx\n'
+                   '  %r10 = load i32, ptr addrspace(1) %r10p, align 4\n'
+                   '  %g10 = load i32, ptr addrspace(1) %g10p, align 4\n'
+                   '  %b10 = load i32, ptr addrspace(1) %b10p, align 4\n'
+                   '  %i01_32 = add i32 %row1, %x02\n'
+                   '  %i01 = zext i32 %i01_32 to i64\n'
+                   '  %p01a = getelementptr inbounds i32, ptr addrspace(1) %src, i64 %i01\n'
+                   '  %lo01 = load i32, ptr addrspace(1) %p01a, align 4\n'
+                   '  %i01_1 = add i64 %i01, 1\n'
+                   '  %p01b = getelementptr inbounds i32, ptr addrspace(1) %src, i64 %i01_1\n'
+                   '  %hi01 = load i32, ptr addrspace(1) %p01b, align 4\n'
+                   '  %r01i = and i32 %lo01, 65535\n'
+                   '  %g01i = lshr i32 %lo01, 16\n'
+                   '  %b01i = and i32 %hi01, 65535\n'
+                   '  %r01idx = zext i32 %r01i to i64\n'
+                   '  %g01idx = zext i32 %g01i to i64\n'
+                   '  %b01idx = zext i32 %b01i to i64\n'
+                   '  %r01p = getelementptr inbounds i32, ptr addrspace(1) %table, i64 %r01idx\n'
+                   '  %g01p = getelementptr inbounds i32, ptr addrspace(1) %table, i64 %g01idx\n'
+                   '  %b01p = getelementptr inbounds i32, ptr addrspace(1) %table, i64 %b01idx\n'
+                   '  %r01 = load i32, ptr addrspace(1) %r01p, align 4\n'
+                   '  %g01 = load i32, ptr addrspace(1) %g01p, align 4\n'
+                   '  %b01 = load i32, ptr addrspace(1) %b01p, align 4\n'
+                   '  %i11_32 = add i32 %row1, %x12\n'
+                   '  %i11 = zext i32 %i11_32 to i64\n'
+                   '  %p11a = getelementptr inbounds i32, ptr addrspace(1) %src, i64 %i11\n'
+                   '  %lo11 = load i32, ptr addrspace(1) %p11a, align 4\n'
+                   '  %i11_1 = add i64 %i11, 1\n'
+                   '  %p11b = getelementptr inbounds i32, ptr addrspace(1) %src, i64 %i11_1\n'
+                   '  %hi11 = load i32, ptr addrspace(1) %p11b, align 4\n'
+                   '  %r11i = and i32 %lo11, 65535\n'
+                   '  %g11i = lshr i32 %lo11, 16\n'
+                   '  %b11i = and i32 %hi11, 65535\n'
+                   '  %r11idx = zext i32 %r11i to i64\n'
+                   '  %g11idx = zext i32 %g11i to i64\n'
+                   '  %b11idx = zext i32 %b11i to i64\n'
+                   '  %r11p = getelementptr inbounds i32, ptr addrspace(1) %table, i64 %r11idx\n'
+                   '  %g11p = getelementptr inbounds i32, ptr addrspace(1) %table, i64 %g11idx\n'
+                   '  %b11p = getelementptr inbounds i32, ptr addrspace(1) %table, i64 %b11idx\n'
+                   '  %r11 = load i32, ptr addrspace(1) %r11p, align 4\n'
+                   '  %g11 = load i32, ptr addrspace(1) %g11p, align 4\n'
+                   '  %b11 = load i32, ptr addrspace(1) %b11p, align 4\n'
+                   '  %wx0 = sub i32 256, %fx\n'
+                   '  %wy0 = sub i32 256, %fy\n'
+                   '  %w00 = mul i32 %wx0, %wy0\n'
+                   '  %w10 = mul i32 %fx, %wy0\n'
+                   '  %w01 = mul i32 %wx0, %fy\n'
+                   '  %w11 = mul i32 %fx, %fy\n'
+                   '  %rw00 = mul i32 %r00, %w00\n'
+                   '  %rw10 = mul i32 %r10, %w10\n'
+                   '  %rw01 = mul i32 %r01, %w01\n'
+                   '  %rw11 = mul i32 %r11, %w11\n'
+                   '  %rs0 = add i32 %rw00, %rw10\n'
+                   '  %rs1 = add i32 %rw01, %rw11\n'
+                   '  %rsum = add i32 %rs0, %rs1\n'
+                   '  %rrnd = add i32 %rsum, 32768\n'
+                   '  %rv = lshr i32 %rrnd, 16\n'
+                   '  %gw00 = mul i32 %g00, %w00\n'
+                   '  %gw10 = mul i32 %g10, %w10\n'
+                   '  %gw01 = mul i32 %g01, %w01\n'
+                   '  %gw11 = mul i32 %g11, %w11\n'
+                   '  %gs0 = add i32 %gw00, %gw10\n'
+                   '  %gs1 = add i32 %gw01, %gw11\n'
+                   '  %gsum = add i32 %gs0, %gs1\n'
+                   '  %grnd = add i32 %gsum, 32768\n'
+                   '  %gv = lshr i32 %grnd, 16\n'
+                   '  %bw00 = mul i32 %b00, %w00\n'
+                   '  %bw10 = mul i32 %b10, %w10\n'
+                   '  %bw01 = mul i32 %b01, %w01\n'
+                   '  %bw11 = mul i32 %b11, %w11\n'
+                   '  %bs0 = add i32 %bw00, %bw10\n'
+                   '  %bs1 = add i32 %bw01, %bw11\n'
+                   '  %bsum = add i32 %bs0, %bs1\n'
+                   '  %brnd = add i32 %bsum, 32768\n'
+                   '  %bv = lshr i32 %brnd, 16\n'
+                   '  %srs = shl i32 %rv, 16\n'
+                   '  %sgs = shl i32 %gv, 8\n'
+                   '  %srg = or i32 %srs, %sgs\n'
+                   '  %srgb = or i32 %srg, %bv\n'
+                   '  %spx = or i32 %srgb, -16777216\n'
+                   '  br label %store\n'
+                   '\n'
+                   'store:\n'
+                   '  %px = phi i32 [ %fpx, %fast ], [ %spx, %scaled ]\n'
+                   '  %ds64 = zext i32 %ds to i64\n'
+                   '  %drow = mul i64 %y64, %ds64\n'
+                   '  %di = add i64 %drow, %x64\n'
+                   '  %dp = getelementptr inbounds i32, ptr addrspace(1) %dst, i64 %di\n'
+                   '  store i32 %px, ptr addrspace(1) %dp, align 4\n'
+                   '  br label %done\n'
+                   '\n'
+                   'done:\n'
+                   '  ret void\n'
+                   '}'),
+                  ('define void @scanout_opaque(ptr addrspace(1) noundef readonly "air-buffer-no-alias" %src, ptr addrspace(1) noundef "air-buffer-no-alias" %dst, ptr addrspace(2) noundef readonly align 16 dereferenceable(16) "air-buffer-no-alias" %p, <2 x i32> noundef %gid) local_unnamed_addr #0 {\n'
+                   'entry:\n'
+                   '  %w = load i32, ptr addrspace(2) %p, align 16\n'
+                   '  %ph = getelementptr inbounds i32, ptr addrspace(2) %p, i64 1\n'
+                   '  %h = load i32, ptr addrspace(2) %ph, align 4\n'
+                   '  %pss = getelementptr inbounds i32, ptr addrspace(2) %p, i64 2\n'
+                   '  %ss = load i32, ptr addrspace(2) %pss, align 8\n'
+                   '  %pds = getelementptr inbounds i32, ptr addrspace(2) %p, i64 3\n'
+                   '  %ds = load i32, ptr addrspace(2) %pds, align 4\n'
+                   '  %x = extractelement <2 x i32> %gid, i64 0\n'
+                   '  %y = extractelement <2 x i32> %gid, i64 1\n'
+                   '  %inx = icmp ult i32 %x, %w\n'
+                   '  %iny = icmp ult i32 %y, %h\n'
+                   '  %in = and i1 %inx, %iny\n'
+                   '  br i1 %in, label %body, label %done\n'
+                   '\n'
+                   'body:\n'
+                   '  %x64 = zext i32 %x to i64\n'
+                   '  %y64 = zext i32 %y to i64\n'
+                   '  %ss64 = zext i32 %ss to i64\n'
+                   '  %srow = mul i64 %y64, %ss64\n'
+                   '  %si = add i64 %srow, %x64\n'
+                   '  %sp = getelementptr inbounds i32, ptr addrspace(1) %src, i64 %si\n'
+                   '  %v = load i32, ptr addrspace(1) %sp, align 4\n'
+                   '  %px = or i32 %v, -16777216\n'
+                   '  %ds64 = zext i32 %ds to i64\n'
+                   '  %drow = mul i64 %y64, %ds64\n'
+                   '  %di = add i64 %drow, %x64\n'
+                   '  %dp = getelementptr inbounds i32, ptr addrspace(1) %dst, i64 %di\n'
+                   '  store i32 %px, ptr addrspace(1) %dp, align 4\n'
+                   '  br label %done\n'
+                   '\n'
+                   'done:\n'
+                   '  ret void\n'
+                   '}',
+                   'define void @scanout_opaque(ptr addrspace(1) noundef readonly "air-buffer-no-alias" %src, ptr addrspace(1) noundef "air-buffer-no-alias" %dst, ptr addrspace(2) noundef readonly align 16 dereferenceable(16) "air-buffer-no-alias" %p, <2 x i32> noundef %gid) local_unnamed_addr #0 {\n'
+                   'entry:\n'
+                   '  %pw = load i32, ptr addrspace(2) %p, align 16\n'
+                   '  %ph = getelementptr inbounds i32, ptr addrspace(2) %p, i64 1\n'
+                   '  %phv = load i32, ptr addrspace(2) %ph, align 4\n'
+                   '  %pss = getelementptr inbounds i32, ptr addrspace(2) %p, i64 2\n'
+                   '  %ss = load i32, ptr addrspace(2) %pss, align 8\n'
+                   '  %pds = getelementptr inbounds i32, ptr addrspace(2) %p, i64 3\n'
+                   '  %ds = load i32, ptr addrspace(2) %pds, align 4\n'
+                   '  %w = and i32 %pw, 65535\n'
+                   '  %sw_raw = lshr i32 %pw, 16\n'
+                   '  %sw_z = icmp eq i32 %sw_raw, 0\n'
+                   '  %sw = select i1 %sw_z, i32 %w, i32 %sw_raw\n'
+                   '  %h = and i32 %phv, 65535\n'
+                   '  %sh_raw = lshr i32 %phv, 16\n'
+                   '  %sh_z = icmp eq i32 %sh_raw, 0\n'
+                   '  %sh = select i1 %sh_z, i32 %h, i32 %sh_raw\n'
+                   '  %x = extractelement <2 x i32> %gid, i64 0\n'
+                   '  %y = extractelement <2 x i32> %gid, i64 1\n'
+                   '  %inx = icmp ult i32 %x, %w\n'
+                   '  %iny = icmp ult i32 %y, %h\n'
+                   '  %in = and i1 %inx, %iny\n'
+                   '  br i1 %in, label %body, label %done\n'
+                   '\n'
+                   'body:\n'
+                   '  %x64 = zext i32 %x to i64\n'
+                   '  %y64 = zext i32 %y to i64\n'
+                   '  %ss64 = zext i32 %ss to i64\n'
+                   '  %same_w = icmp eq i32 %sw, %w\n'
+                   '  %same_h = icmp eq i32 %sh, %h\n'
+                   '  %same = and i1 %same_w, %same_h\n'
+                   '  br i1 %same, label %fast, label %scaled\n'
+                   '\n'
+                   'fast:\n'
+                   '  %fsrow = mul i64 %y64, %ss64\n'
+                   '  %fsi = add i64 %fsrow, %x64\n'
+                   '  %fsp = getelementptr inbounds i32, ptr addrspace(1) %src, i64 %fsi\n'
+                   '  %fv = load i32, ptr addrspace(1) %fsp, align 4\n'
+                   '  %fpx = or i32 %fv, -16777216\n'
+                   '  br label %store\n'
+                   '\n'
+                   'scaled:\n'
+                   '  %swf = uitofp i32 %sw to float\n'
+                   '  %wf = uitofp i32 %w to float\n'
+                   '  %shf = uitofp i32 %sh to float\n'
+                   '  %hf = uitofp i32 %h to float\n'
+                   '  %xf = uitofp i32 %x to float\n'
+                   '  %scale_x = fdiv float %swf, %wf\n'
+                   '  %scale_y = fdiv float %shf, %hf\n'
+                   '  %x05 = fadd float %xf, 5.000000e-01\n'
+                   '  %qx = fmul float %x05, %scale_x\n'
+                   '  %cx = fsub float %qx, 5.000000e-01\n'
+                   '  %cx_neg = fcmp olt float %cx, 0.000000e+00\n'
+                   '  %cx_lo = select i1 %cx_neg, float 0.000000e+00, float %cx\n'
+                   '  %swm1 = sub i32 %sw, 1\n'
+                   '  %swm1f = uitofp i32 %swm1 to float\n'
+                   '  %cx_hi = fcmp ogt float %cx_lo, %swm1f\n'
+                   '  %cx_cl = select i1 %cx_hi, float %swm1f, float %cx_lo\n'
+                   '  %axf = fmul float %cx_cl, 2.560000e+02\n'
+                   '  %ax = fptoui float %axf to i32\n'
+                   '  %sx0 = lshr i32 %ax, 8\n'
+                   '  %fx = and i32 %ax, 255\n'
+                   '  %sx0p1 = add i32 %sx0, 1\n'
+                   '  %sx1_lt = icmp ult i32 %sx0p1, %sw\n'
+                   '  %sx1 = select i1 %sx1_lt, i32 %sx0p1, i32 %swm1\n'
+                   '  %yf = uitofp i32 %y to float\n'
+                   '  %y05 = fadd float %yf, 5.000000e-01\n'
+                   '  %qy = fmul float %y05, %scale_y\n'
+                   '  %cy = fsub float %qy, 5.000000e-01\n'
+                   '  %cy_neg = fcmp olt float %cy, 0.000000e+00\n'
+                   '  %cy_lo = select i1 %cy_neg, float 0.000000e+00, float %cy\n'
+                   '  %shm1 = sub i32 %sh, 1\n'
+                   '  %shm1f = uitofp i32 %shm1 to float\n'
+                   '  %cy_hi = fcmp ogt float %cy_lo, %shm1f\n'
+                   '  %cy_cl = select i1 %cy_hi, float %shm1f, float %cy_lo\n'
+                   '  %ayf = fmul float %cy_cl, 2.560000e+02\n'
+                   '  %ay = fptoui float %ayf to i32\n'
+                   '  %sy0 = lshr i32 %ay, 8\n'
+                   '  %fy = and i32 %ay, 255\n'
+                   '  %sy0p1 = add i32 %sy0, 1\n'
+                   '  %sy1_lt = icmp ult i32 %sy0p1, %sh\n'
+                   '  %sy1 = select i1 %sy1_lt, i32 %sy0p1, i32 %shm1\n'
+                   '  %row0 = mul i32 %sy0, %ss\n'
+                   '  %row1 = mul i32 %sy1, %ss\n'
+                   '  %i00_32 = add i32 %row0, %sx0\n'
+                   '  %i00 = zext i32 %i00_32 to i64\n'
+                   '  %p00a = getelementptr inbounds i32, ptr addrspace(1) %src, i64 %i00\n'
+                   '  %v00 = load i32, ptr addrspace(1) %p00a, align 4\n'
+                   '  %i10_32 = add i32 %row0, %sx1\n'
+                   '  %i10 = zext i32 %i10_32 to i64\n'
+                   '  %p10a = getelementptr inbounds i32, ptr addrspace(1) %src, i64 %i10\n'
+                   '  %v10 = load i32, ptr addrspace(1) %p10a, align 4\n'
+                   '  %i01_32 = add i32 %row1, %sx0\n'
+                   '  %i01 = zext i32 %i01_32 to i64\n'
+                   '  %p01a = getelementptr inbounds i32, ptr addrspace(1) %src, i64 %i01\n'
+                   '  %v01 = load i32, ptr addrspace(1) %p01a, align 4\n'
+                   '  %i11_32 = add i32 %row1, %sx1\n'
+                   '  %i11 = zext i32 %i11_32 to i64\n'
+                   '  %p11a = getelementptr inbounds i32, ptr addrspace(1) %src, i64 %i11\n'
+                   '  %v11 = load i32, ptr addrspace(1) %p11a, align 4\n'
+                   '  %wx0 = sub i32 256, %fx\n'
+                   '  %wy0 = sub i32 256, %fy\n'
+                   '  %w00 = mul i32 %wx0, %wy0\n'
+                   '  %w10 = mul i32 %fx, %wy0\n'
+                   '  %w01 = mul i32 %wx0, %fy\n'
+                   '  %w11 = mul i32 %fx, %fy\n'
+                   '  %b00 = and i32 %v00, 255\n'
+                   '  %b10 = and i32 %v10, 255\n'
+                   '  %b01 = and i32 %v01, 255\n'
+                   '  %b11 = and i32 %v11, 255\n'
+                   '  %bw00 = mul i32 %b00, %w00\n'
+                   '  %bw10 = mul i32 %b10, %w10\n'
+                   '  %bw01 = mul i32 %b01, %w01\n'
+                   '  %bw11 = mul i32 %b11, %w11\n'
+                   '  %bs0 = add i32 %bw00, %bw10\n'
+                   '  %bs1 = add i32 %bw01, %bw11\n'
+                   '  %bsum = add i32 %bs0, %bs1\n'
+                   '  %brnd = add i32 %bsum, 32768\n'
+                   '  %bv = lshr i32 %brnd, 16\n'
+                   '  %g00s = lshr i32 %v00, 8\n'
+                   '  %g00 = and i32 %g00s, 255\n'
+                   '  %g10s = lshr i32 %v10, 8\n'
+                   '  %g10 = and i32 %g10s, 255\n'
+                   '  %g01s = lshr i32 %v01, 8\n'
+                   '  %g01 = and i32 %g01s, 255\n'
+                   '  %g11s = lshr i32 %v11, 8\n'
+                   '  %g11 = and i32 %g11s, 255\n'
+                   '  %gw00 = mul i32 %g00, %w00\n'
+                   '  %gw10 = mul i32 %g10, %w10\n'
+                   '  %gw01 = mul i32 %g01, %w01\n'
+                   '  %gw11 = mul i32 %g11, %w11\n'
+                   '  %gs0 = add i32 %gw00, %gw10\n'
+                   '  %gs1 = add i32 %gw01, %gw11\n'
+                   '  %gsum = add i32 %gs0, %gs1\n'
+                   '  %grnd = add i32 %gsum, 32768\n'
+                   '  %gv = lshr i32 %grnd, 16\n'
+                   '  %r00s = lshr i32 %v00, 16\n'
+                   '  %r00 = and i32 %r00s, 255\n'
+                   '  %r10s = lshr i32 %v10, 16\n'
+                   '  %r10 = and i32 %r10s, 255\n'
+                   '  %r01s = lshr i32 %v01, 16\n'
+                   '  %r01 = and i32 %r01s, 255\n'
+                   '  %r11s = lshr i32 %v11, 16\n'
+                   '  %r11 = and i32 %r11s, 255\n'
+                   '  %rw00 = mul i32 %r00, %w00\n'
+                   '  %rw10 = mul i32 %r10, %w10\n'
+                   '  %rw01 = mul i32 %r01, %w01\n'
+                   '  %rw11 = mul i32 %r11, %w11\n'
+                   '  %rs0 = add i32 %rw00, %rw10\n'
+                   '  %rs1 = add i32 %rw01, %rw11\n'
+                   '  %rsum = add i32 %rs0, %rs1\n'
+                   '  %rrnd = add i32 %rsum, 32768\n'
+                   '  %rv = lshr i32 %rrnd, 16\n'
+                   '  %sgs = shl i32 %gv, 8\n'
+                   '  %srs = shl i32 %rv, 16\n'
+                   '  %srgb = or i32 %bv, %sgs\n'
+                   '  %srgb2 = or i32 %srgb, %srs\n'
+                   '  %spx = or i32 %srgb2, -16777216\n'
+                   '  br label %store\n'
+                   '\n'
+                   'store:\n'
+                   '  %px = phi i32 [ %fpx, %fast ], [ %spx, %scaled ]\n'
+                   '  %ds64 = zext i32 %ds to i64\n'
+                   '  %drow = mul i64 %y64, %ds64\n'
+                   '  %di = add i64 %drow, %x64\n'
+                   '  %dp = getelementptr inbounds i32, ptr addrspace(1) %dst, i64 %di\n'
+                   '  store i32 %px, ptr addrspace(1) %dp, align 4\n'
+                   '  br label %done\n'
+                   '\n'
+                   'done:\n'
+                   '  ret void\n'
+                   '}'),
+              ],
+              'drivers/AdrenoMetal/GpuScanoutPresenter.h': [
+                  ('    uint32_t format;  // NGP_BGRX8888, NGP_RGBA16F_LINEAR or NGP_RGBA16F_ENCODED\n};',
+                   '    uint32_t format;  // NGP_BGRX8888, NGP_RGBA16F_LINEAR or NGP_RGBA16F_ENCODED\n    uint64_t targetOffset = 0;\n};'),
+                  ('        if (!frame.base || ((uintptr_t)frame.base & (page - 1)) || !frame.bytes || (frame.bytes & (page - 1)) ||\n'
+                   '            frame.width != scanout_.width || frame.height != scanout_.height || frame.stride < row ||\n'
+                   '            (size_t)frame.height > frame.bytes / frame.stride || frame.stride * (frame.height - 1) + row > frame.bytes) return kBadFrame;\n'
+                   '        const uint32_t rows = gHalfRows.load(std::memory_order_relaxed) ? frame.height / 2 : frame.height;\n'
+                   '        id<MTLBuffer> source = sourceFor(frame);\n'
+                   '        if (!source) return kNoResource;\n'
+                   '        if (!(frame.stride & 3) && !(scanout_.stride & 3) && pipeline(opaque_, opaqueFailed_, @"scanout_opaque")) {\n'
+                   '            id<MTLCommandBuffer> commands = [queue_ commandBuffer];\n'
+                   '            id<MTLComputeCommandEncoder> encoder = commands ? [commands computeCommandEncoder] : nil;\n'
+                   '            if (!encoder) return kNoResource;\n'
+                   '            const uint32_t params[4] = {frame.width, rows, (uint32_t)(frame.stride / 4), (uint32_t)(scanout_.stride / 4)};\n'
+                   '            [encoder setComputePipelineState:opaque_];\n'
+                   '            [encoder setBuffer:source offset:0 atIndex:0];\n'
+                   '            [encoder setBuffer:target_ offset:0 atIndex:1];\n'
+                   '            [encoder setBytes:params length:sizeof params atIndex:3];\n'
+                   '            [encoder dispatchThreadgroups:MTLSizeMake((frame.width + 15) / 16, (rows + 7) / 8, 1) threadsPerThreadgroup:MTLSizeMake(16, 8, 1)];\n'
+                   '            [encoder endEncoding];\n'
+                   '            [commands commit];\n'
+                   '            [commands waitUntilCompleted];\n'
+                   '            return commands.status == MTLCommandBufferStatusCompleted ? kOk : kGpuFailed;\n'
+                   '        }',
+                   '        const bool sameSize = frame.width == scanout_.width && frame.height == scanout_.height;\n'
+                   '        if (!frame.base || ((uintptr_t)frame.base & (page - 1)) || !frame.bytes || (frame.bytes & (page - 1)) ||\n'
+                   '            !frame.width || !frame.height || frame.width > 65535 || frame.height > 65535 ||\n'
+                   '            scanout_.width > 65535 || scanout_.height > 65535 || frame.stride < row ||\n'
+                   '            (size_t)frame.height > frame.bytes / frame.stride || frame.stride * (frame.height - 1) + row > frame.bytes) return kBadFrame;\n'
+                   '        const uint32_t outW = scanout_.width;\n'
+                   '        const uint32_t rows = gHalfRows.load(std::memory_order_relaxed) ? scanout_.height / 2 : scanout_.height;\n'
+                   '        id<MTLBuffer> source = sourceFor(frame);\n'
+                   '        if (!source) return kNoResource;\n'
+                   '        if (!(frame.stride & 3) && !(scanout_.stride & 3) && pipeline(opaque_, opaqueFailed_, @"scanout_opaque")) {\n'
+                   '            id<MTLCommandBuffer> commands = [queue_ commandBuffer];\n'
+                   '            id<MTLComputeCommandEncoder> encoder = commands ? [commands computeCommandEncoder] : nil;\n'
+                   '            if (!encoder) return kNoResource;\n'
+                   '            const uint32_t params[4] = {outW | (frame.width << 16), rows | (frame.height << 16), (uint32_t)(frame.stride / 4), (uint32_t)(scanout_.stride / 4)};\n'
+                   '            const uint64_t dstOff = (frame.targetOffset <= scanout_.bytes && scanout_.stride * rows <= scanout_.bytes - frame.targetOffset) ? frame.targetOffset : 0ULL;\n'
+                   '            [encoder setComputePipelineState:opaque_];\n'
+                   '            [encoder setBuffer:source offset:0 atIndex:0];\n'
+                   '            [encoder setBuffer:target_ offset:dstOff atIndex:1];\n'
+                   '            [encoder setBytes:params length:sizeof params atIndex:3];\n'
+                   '            [encoder dispatchThreadgroups:MTLSizeMake((outW + 15) / 16, (rows + 7) / 8, 1) threadsPerThreadgroup:MTLSizeMake(16, 8, 1)];\n'
+                   '            [encoder endEncoding];\n'
+                   '            [commands commit];\n'
+                   '            [commands waitUntilCompleted];\n'
+                   '            return commands.status == MTLCommandBufferStatusCompleted ? kOk : kGpuFailed;\n'
+                   '        }\n'
+                   '        if (!sameSize) return kNoResource;'),
+                  ('        if (!frame.base || ((uintptr_t)frame.base & (page - 1)) || !frame.bytes || (frame.bytes & (page - 1)) ||\n'
+                   '            frame.width != scanout_.width || frame.height != scanout_.height || frame.stride < row || (frame.stride & 3) ||\n'
+                   '            (scanout_.stride & 3) || frame.stride * (frame.height - 1) + row > frame.bytes) return kBadFrame;\n'
+                   '        const bool encoded = frame.format == NGP_RGBA16F_ENCODED;\n'
+                   '        if (!pipeline(convert_, convertFailed_, @"scanout_convert") || !table(encoded)) return kNoResource;\n'
+                   '        id<MTLBuffer> source = sourceFor(frame);\n'
+                   '        if (!source) return kNoResource;\n'
+                   '        id<MTLCommandBuffer> commands = [queue_ commandBuffer];\n'
+                   '        id<MTLComputeCommandEncoder> encoder = commands ? [commands computeCommandEncoder] : nil;\n'
+                   '        if (!encoder) return kNoResource;\n'
+                   '        const uint32_t params[4] = {frame.width, frame.height, (uint32_t)(frame.stride / 4), (uint32_t)(scanout_.stride / 4)};\n'
+                   '        [encoder setComputePipelineState:convert_];\n'
+                   '        [encoder setBuffer:source offset:0 atIndex:0];\n'
+                   '        [encoder setBuffer:target_ offset:0 atIndex:1];\n'
+                   '        [encoder setBuffer:tables_[encoded] offset:0 atIndex:2];\n'
+                   '        [encoder setBytes:params length:sizeof params atIndex:3];\n'
+                   '        [encoder dispatchThreadgroups:MTLSizeMake((frame.width + 15) / 16, (frame.height + 7) / 8, 1)',
+                   '        if (!frame.base || ((uintptr_t)frame.base & (page - 1)) || !frame.bytes || (frame.bytes & (page - 1)) ||\n'
+                   '            !frame.width || !frame.height || frame.width > 65535 || frame.height > 65535 ||\n'
+                   '            scanout_.width > 65535 || scanout_.height > 65535 || frame.stride < row || (frame.stride & 3) ||\n'
+                   '            (scanout_.stride & 3) || frame.stride * (frame.height - 1) + row > frame.bytes) return kBadFrame;\n'
+                   '        const bool encoded = frame.format == NGP_RGBA16F_ENCODED;\n'
+                   '        if (!pipeline(convert_, convertFailed_, @"scanout_convert") || !table(encoded)) return kNoResource;\n'
+                   '        id<MTLBuffer> source = sourceFor(frame);\n'
+                   '        if (!source) return kNoResource;\n'
+                   '        id<MTLCommandBuffer> commands = [queue_ commandBuffer];\n'
+                   '        id<MTLComputeCommandEncoder> encoder = commands ? [commands computeCommandEncoder] : nil;\n'
+                   '        if (!encoder) return kNoResource;\n'
+                   '        const uint32_t params[4] = {scanout_.width | (frame.width << 16), scanout_.height | (frame.height << 16), (uint32_t)(frame.stride / 4), (uint32_t)(scanout_.stride / 4)};\n'
+                   '        const uint64_t dstOff = (frame.targetOffset <= scanout_.bytes && scanout_.stride * scanout_.height <= scanout_.bytes - frame.targetOffset) ? frame.targetOffset : 0ULL;\n'
+                   '        [encoder setComputePipelineState:convert_];\n'
+                   '        [encoder setBuffer:source offset:0 atIndex:0];\n'
+                   '        [encoder setBuffer:target_ offset:dstOff atIndex:1];\n'
+                   '        [encoder setBuffer:tables_[encoded] offset:0 atIndex:2];\n'
+                   '        [encoder setBytes:params length:sizeof params atIndex:3];\n'
+                   '        [encoder dispatchThreadgroups:MTLSizeMake((scanout_.width + 15) / 16, (scanout_.height + 7) / 8, 1)'),
+              ],
+              'drivers/AdrenoMetal/GpuScanoutClient.h': [
+                  ('        const gpupresent::Result r = presenter_->present({(const void *)(uintptr_t)swap.address, (size_t)((swap.bytes + page - 1) & ~(page - 1)),\n'
+                   '                                                          (size_t)swap.stride, swap.width, swap.height, swap.reserved, swap.format});',
+                   '        const bool dblBuf = (scanout_.bytes >= 0x01400000ULL && (size_t)scanout_.stride * (size_t)scanout_.height <= 0x00A00000ULL);\n'
+                   '        const uint32_t fbIdx = dblBuf ? (uint32_t)(swap.sequence & 1ULL) : 0u;\n'
+                   '        const uint64_t dstOff = dblBuf ? ((uint64_t)fbIdx * 0x00A00000ULL) : 0ULL;\n'
+                   '        const gpupresent::Result r = presenter_->present({(const void *)(uintptr_t)swap.address, (size_t)((swap.bytes + page - 1) & ~(page - 1)),\n'
+                   '                                                          (size_t)swap.stride, swap.width, swap.height, swap.reserved, swap.format, dstOff});'),
+                  ('        if (r == gpupresent::kOk && swap.format == NGP_BGRX8888 && stats_->verified < 4) verify(swap);',
+                   '        if (r == gpupresent::kOk && swap.format == NGP_BGRX8888 && swap.width == scanout_.width && swap.height == scanout_.height && stats_->verified < 4) verify(swap);'),
+                  ('        NGPComplete done = {swap.sequence, r == gpupresent::kOk ? 0u : 0xe00002bcu /* kIOReturnError */, 0};',
+                   '        NGPComplete done = {swap.sequence, r == gpupresent::kOk ? 0u : 0xe00002bcu /* kIOReturnError */, dblBuf ? (1u + fbIdx) : 0u};'),
+              ],
+          }
+          for rel, pairs in edits.items():
+              p = pathlib.Path(rel)
+              txt = p.read_text()
+              for old, new in pairs:
+                  assert old in txt, f'Expected {old!r} in {rel}'
+                  txt = txt.replace(old, new)
+              p.write_text(txt)
+          PY
+
+      - name: Build Turnip (libvulkan_freedreno.dylib) for arm64-apple-ios${{ env.IOS_TARGET }}
+        working-directory: UniXNU
+        run: |
+          python3 scripts/build-turnip-darwin.py --target ios
+
+      - name: Build NativeAdrenoMetal.bundle + adrenoprobed + owner trustcache module
+        working-directory: UniXNU
+        run: |
+          python3 scripts/build-adreno-metal-plugin.py --target ios --no-replay
+          python3 - <<'PY'
+          import json, pathlib, struct, uuid
+
+          out = pathlib.Path('build/adreno-metal-plugin')
+          trust = json.loads((out / 'trust.json').read_text())
+          hashes = sorted({
+              bytes.fromhex(trust['cdhash']),
+              bytes.fromhex(trust['daemon_cdhash']),
+              bytes.fromhex(trust['turnip_cdhash']),
+          })
+          ident = uuid.uuid5(uuid.NAMESPACE_URL, 'org.blu-sharky.adreno-metal:' + ''.join(h.hex() for h in hashes))
+          module = struct.pack('<I16sI', 2, ident.bytes, len(hashes)) + b''.join(h + bytes([2, 0, 0, 0]) for h in hashes)
+          (out / 'owner-module.tc').write_bytes(module)
+          print('Wrote owner-module.tc with', len(hashes), 'CDHashes:', [h.hex() for h in hashes])
+          PY
+          python3 scripts/make-gpu-addon.py --publish build/adreno-metal-plugin/gpu-addon.bin
+          otool -l build/adreno-metal-plugin/NativeAdrenoMetal.bundle/NativeAdrenoMetal | grep -A 4 LC_BUILD_VERSION || true
+          otool -l build/adreno-metal-plugin/NativeAdrenoMetal.bundle/libvulkan_freedreno.dylib | grep -A 4 LC_BUILD_VERSION || true
+
+      - name: Upload perseus iOS 16.7 GPU plugin bundle artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: perseus-gpu-plugin-ios${{ env.IOS_TARGET }}
+          retention-days: 30
+          if-no-files-found: error
+          path: |
+            UniXNU/build/adreno-metal-plugin/NativeAdrenoMetal.bundle/**
+            UniXNU/build/adreno-metal-plugin/adrenoprobed
+            UniXNU/build/adreno-metal-plugin/*.plist
+            UniXNU/build/adreno-metal-plugin/trust.json
+            UniXNU/build/adreno-metal-plugin/owner-module.tc
+            UniXNU/build/adreno-metal-plugin/gpu-addon.bin

@@ -1,0 +1,58 @@
+diff --git a/osfmk/arm64/start.s b/osfmk/arm64/start.s
+index 6bfc3cd..d2ca7cf 100644
+--- a/osfmk/arm64/start.s
++++ b/osfmk/arm64/start.s
+@@ -86,6 +86,17 @@
+ 	msr		SPSel, #0									// Back to SP0
+ 	mov		lr, x1
+ #else
++	/* DIAG BAR 3 (GREEN) */
++	movz	x9, #0x9d40, lsl #16
++	movz	x10, #0x0084, lsl #16
++	add	x9, x9, x10
++	movz	x10, #0xff00, lsl #16
++	movk	x10, #0xff00
++	movz	x11, #0x8000
++13:	str	w10, [x9], #4
++	subs	x11, x11, #1
++	b.ne	13b
++	dsb	sy
+ 	msr		SCTLR_EL1, x0
+ #endif /* defined(KERNEL_INTEGRITY_KTRR) */
+ .endmacro
+@@ -461,6 +472,17 @@ start_cpu:
+ 	.align 2
+ 	.globl EXT(start_first_cpu)
+ LEXT(start_first_cpu)
++	/* DIAG BAR 1 (RED) */
++	movz	x9, #0x9d40, lsl #16
++	movz	x10, #0x0080, lsl #16
++	add	x9, x9, x10
++	movz	x10, #0x00ff, lsl #16
++	orr	x10, x10, #0xff000000
++	movz	x11, #0x8000
++11:	str	w10, [x9], #4
++	subs	x11, x11, #1
++	b.ne	11b
++	dsb	sy
+ 
+ 	// Unlock the core for debugging
+ 	msr		OSLAR_EL1, xzr
+@@ -621,6 +643,17 @@ Lbootstrap_tables_exhausted:
+ 	// the early debugger rather than corrupting memory or forging a map.
+ 	b Lbootstrap_tables_exhausted
+ Lbootstrap_tables_ready:
++	/* DIAG BAR 2 (YELLOW) */
++	movz	x9, #0x9d40, lsl #16
++	movz	x10, #0x0082, lsl #16
++	add	x9, x9, x10
++	movz	x10, #0xffff, lsl #16
++	movk	x10, #0xff00
++	movz	x11, #0x8000
++12:	str	w10, [x9], #4
++	subs	x11, x11, #1
++	b.ne	12b
++	dsb	sy
+ 	/* Ensure TTEs are visible */
+ 	dsb		ish
+ 

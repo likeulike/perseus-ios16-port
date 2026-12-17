@@ -1,0 +1,48 @@
+diff --git a/iokit/Kernel/IOUserClient.cpp b/iokit/Kernel/IOUserClient.cpp
+--- a/iokit/Kernel/IOUserClient.cpp
++++ b/iokit/Kernel/IOUserClient.cpp
+@@ -608,6 +608,16 @@
+ 	if (!obj) {
+ 		return;
+ 	}
++
++	uint64_t _vp = *(const uint64_t *)obj;
++	if (_vp < 0xfffffff004000000ULL || _vp > 0xfffffff00a000000ULL) {
++		char pnm[32] = {0};
++		proc_selfname(pnm, sizeof(pnm));
++		const uint64_t *q = (const uint64_t *)obj;
++		IOLog("PERSEUS BAD_CONNECT %s obj=%p lr=%p q0=0x%llx q1=0x%llx q2=0x%llx q3=0x%llx\n",
++		    pnm, obj, __builtin_return_address(0), q[0], q[1], q[2], q[3]);
++		return;
++	}
+ 
+ 	if ((uc = OSDynamicCast(IOUserClient, obj))) {
+ 		if (1 == OSDecrementAtomic(&uc->__ipc) && uc->isInactive()) {
+@@ -4979,6 +4989,13 @@
+ 	if (kIOReturnSuccess == ret) {
+ 		ret = client->callExternalMethod( selector, &args );
+ 	}
++	uint64_t _vp2 = *(const uint64_t *)client;
++	if (_vp2 < 0xfffffff004000000ULL || _vp2 > 0xfffffff00a000000ULL) {
++		char pnm[32] = {0};
++		proc_selfname(pnm, sizeof(pnm));
++		IOLog("PERSEUS CORRUPT_EXT %s client=%p sel=%u ret=0x%x vptr=0x%llx\n",
++		    pnm, client, selector, ret, _vp2);
++	}
+ 
+ 	*scalar_outputCnt = args.scalarOutputCount;
+ 	*inband_outputCnt = args.structureOutputSize;
+@@ -5092,6 +5109,13 @@
+ 	if (kIOReturnSuccess == ret) {
+ 		ret = client->callExternalMethod( selector, &args );
+ 	}
++	uint64_t _vp3 = *(const uint64_t *)client;
++	if (_vp3 < 0xfffffff004000000ULL || _vp3 > 0xfffffff00a000000ULL) {
++		char pnm[32] = {0};
++		proc_selfname(pnm, sizeof(pnm));
++		IOLog("PERSEUS CORRUPT_AEXT %s client=%p sel=%u ret=0x%x vptr=0x%llx\n",
++		    pnm, client, selector, ret, _vp3);
++	}
+ 
+ 	*scalar_outputCnt = args.scalarOutputCount;
+ 	*inband_outputCnt = args.structureOutputSize;

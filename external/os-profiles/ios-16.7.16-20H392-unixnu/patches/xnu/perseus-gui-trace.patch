@@ -1,0 +1,151 @@
+--- a/bsd/kern/kern_exit.c
++++ b/bsd/kern/kern_exit.c
+@@ -1832,6 +1832,48 @@ proc_handle_critical_exit(proc_t p, int rv)
+ 	}
+ }
+ 
++struct perseus_proc_dump_ctx {
++	int total;
++	int off;
++	char buf[384];
++};
++
++static int
++perseus_proc_dump_cb(proc_t p, void *arg)
++{
++	struct perseus_proc_dump_ctx *c = (struct perseus_proc_dump_ctx *)arg;
++	c->total++;
++	const char *n = p->p_comm;
++	if (strcmp(n, "backboardd") == 0 || strcmp(n, "SpringBoard") == 0 ||
++	    strcmp(n, "PreBoard") == 0 || strcmp(n, "PurpleBuddy") == 0 ||
++	    strcmp(n, "Setup") == 0 || strcmp(n, "datamigrator") == 0 ||
++	    strcmp(n, "lsd") == 0 || strcmp(n, "installd") == 0 ||
++	    strcmp(n, "runningboardd") == 0 || strcmp(n, "containermanager") == 0 ||
++	    strcmp(n, "keybagd") == 0 || strcmp(n, "lockdownd") == 0 ||
++	    strcmp(n, "mediaserverd") == 0 || strcmp(n, "clocksyncd") == 0 ||
++	    strcmp(n, "securityd") == 0 || strcmp(n, "trustd") == 0) {
++		if (c->off < (int)sizeof(c->buf) - 28) {
++			c->off += snprintf(c->buf + c->off, sizeof(c->buf) - c->off,
++			    " %s(%d)", n, proc_getpid(p));
++		}
++	}
++	return PROC_RETURNED;
++}
++
++char g_perseus_exit_diag[96] = "none";
++volatile uint32_t g_perseus_exit_total = 0;
++
++void
++perseus_dump_procs(int sec)
++{
++	struct perseus_proc_dump_ctx ctx;
++	ctx.total = 0;
++	ctx.off = 0;
++	ctx.buf[0] = '\0';
++	proc_iterate(PROC_ALLPROCLIST | PROC_NOWAITTRANS, perseus_proc_dump_cb, &ctx, NULL, NULL);
++	printf("PERSEUS PROCS +%ds total=%d:%s\n", sec, ctx.total, ctx.buf);
++}
++
+ void
+ proc_prepareexit(proc_t p, int rv, boolean_t perf_notify)
+ {
+@@ -1845,6 +1887,40 @@ proc_prepareexit(proc_t p, int rv, boolean_t perf_notify)
+ 	int kr = 0;
+ 	int create_corpse = FALSE;
+ 
++	if (p->p_comm[0] != '\0' && rv != 0) {
++		static struct { char name[17]; int rv; uint64_t code; int cnt; } seen[32];
++		static int nseen = 0;
++		os_reason_t er = p->p_exit_reason;
++		uint64_t code = er ? (unsigned long long)er->osr_code : 0ULL;
++		int idx = -1;
++		for (int i = 0; i < nseen; i++) {
++			if (seen[i].rv == rv && seen[i].code == code && strcmp(seen[i].name, p->p_comm) == 0) {
++				idx = i;
++				break;
++			}
++		}
++		if (idx < 0 && nseen < 32) {
++			idx = nseen++;
++			strlcpy(seen[idx].name, p->p_comm, sizeof(seen[idx].name));
++			seen[idx].rv = rv;
++			seen[idx].code = code;
++			seen[idx].cnt = 0;
++		}
++		{
++			uint32_t tot = os_atomic_inc(&g_perseus_exit_total, relaxed);
++			snprintf(g_perseus_exit_diag, sizeof(g_perseus_exit_diag),
++			    "#%u %s(rv=%x,sig=%d,c=%llx) x%d",
++			    tot, p->p_comm, rv, WIFSIGNALED(rv) ? WTERMSIG(rv) : 0,
++			    (unsigned long long)code, idx >= 0 ? seen[idx].cnt + 1 : 1);
++		}
++		if (idx >= 0 && (++seen[idx].cnt <= 2 || (seen[idx].cnt % 50) == 0)) {
++			char *desc = er ? exit_reason_get_string_desc(er) : NULL;
++			printf("PERSEUS EXIT #%d: %s[%d] rv=0x%x sig=%d ns=%u code=0x%llx %s\n",
++			    seen[idx].cnt, p->p_comm, proc_getpid(p), rv,
++			    WIFSIGNALED(rv) ? WTERMSIG(rv) : 0, er ? er->osr_namespace : 0, code,
++			    desc ? desc : "");
++		}
++	}
+ 	if (p->p_crash_behavior != 0 || p == initproc) {
+ 		proc_handle_critical_exit(p, rv);
+ 	}
+--- a/bsd/vfs/vfs_syscalls.c
++++ b/bsd/vfs/vfs_syscalls.c
+@@ -9733,6 +9733,18 @@
+ continue_lookup:
+ 	error = nameiat(&nd, fd);
+ 	if (error) {
++		if ((error == EACCES || error == EPERM) && segflg == UIO_USERSPACE) {
++			static int mcnt1 = 0;
++			if (mcnt1 < 15) {
++				mcnt1++;
++				char ubuf[160] = {0};
++				size_t ulen = 0;
++				if (copyinstr(path, ubuf, sizeof(ubuf), &ulen) == 0) {
++					printf("PERSEUS MKDIR_NAMEI %s uid=%d err=%d path=%s\n",
++					    current_proc()->p_comm, kauth_cred_getuid(vfs_context_ucred(ctx)), error, ubuf);
++				}
++			}
++		}
+ 		return error;
+ 	}
+ 	dvp = nd.ni_dvp;
+@@ -9766,6 +9777,18 @@
+ 			    path, ctx);
+ 			error2 = nameiat(&nd, fd);
+ 			if (error2) {
++				if (segflg == UIO_USERSPACE) {
++					static int mcnt2 = 0;
++					if (mcnt2 < 15) {
++						mcnt2++;
++						char ubuf[160] = {0};
++						size_t ulen = 0;
++						if (copyinstr(path, ubuf, sizeof(ubuf), &ulen) == 0) {
++							printf("PERSEUS MKDIR_AUTH %s uid=%d err=%d err2=%d path=%s\n",
++							    current_proc()->p_comm, kauth_cred_getuid(vfs_context_ucred(ctx)), error, error2, ubuf);
++						}
++					}
++				}
+ 				goto out;
+ 			} else {
+ 				vp = nd.ni_vp;
+--- a/security/mac_vfs.c
++++ b/security/mac_vfs.c
+@@ -1057,5 +1057,16 @@
+ 	VFS_KERNEL_DEBUG_START1(33, dvp);
+ 	MAC_CHECK(vnode_check_create, cred, dvp, mac_vnode_label(dvp), cnp, vap);
+ 	VFS_KERNEL_DEBUG_END1(33, dvp);
++	if (error == EACCES || error == EPERM) {
++		static int scnt = 0;
++		const char *pn = current_proc()->p_comm;
++		if (scnt < 15 && (strcmp(pn, "installcoordinat") == 0 || strcmp(pn, "tccd") == 0 ||
++		    strcmp(pn, "logd") == 0 || strcmp(pn, "com.apple.migrat") == 0 ||
++		    strcmp(pn, "accountsd") == 0 || strcmp(pn, "SpringBoard") == 0)) {
++			scnt++;
++			printf("PERSEUS MAC_CREATE %s uid=%d err=%d name=%.*s\n",
++			    pn, kauth_cred_getuid(cred), error, (int)cnp->cn_namelen, cnp->cn_nameptr);
++		}
++	}
+ 	return error;
+ }

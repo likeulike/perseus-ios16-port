@@ -1,0 +1,153 @@
+diff --git a/osfmk/kperf/kperf_kpc.h b/osfmk/kperf/kperf_kpc.h
+--- a/osfmk/kperf/kperf_kpc.h
++++ b/osfmk/kperf/kperf_kpc.h
+@@ -31,6 +31,8 @@
+ 
+ #if KPC
+ #include <kern/kpc.h> /* KPC_MAX_COUNTERS */
++#else
++#define KPC_MAX_COUNTERS 32
+ #endif
+ 
+ void kperf_kpc_thread_ast(thread_t thread);
+diff --git a/osfmk/kperf/kperf_kpc.c b/osfmk/kperf/kperf_kpc.c
+--- a/osfmk/kperf/kperf_kpc.c
++++ b/osfmk/kperf/kperf_kpc.c
+@@ -35,12 +35,16 @@
+ #include <kperf/context.h>
+ #include <kperf/pet.h>
+ #include <kperf/kperf_kpc.h>
++#if KPC
+ #include <kern/kpc.h> /* kpc_cswitch_context, kpc_threads_counting */
++#endif
+ 
+ void
+ kperf_kpc_thread_ast(thread_t thread)
+ {
++#if KPC
+ 	kpc_thread_ast_handler(thread);
++#endif
+ 	kperf_thread_ast_handler(thread);
+ 	thread->kperf_ast = 0;
+ }
+@@ -48,6 +52,7 @@ kperf_kpc_thread_ast(thread_t thread)
+ void
+ kperf_kpc_thread_sample(struct kpcdata *kpcd, int sample_config)
+ {
++#if KPC
+ 	BUF_INFO(PERF_KPC_THREAD_SAMPLE | DBG_FUNC_START, sample_config);
+ 
+ 	kpcd->running = kpc_get_running();
+@@ -68,11 +73,16 @@ kperf_kpc_thread_sample(struct kpcdata *kpcd, int sample_config)
+ 	}
+ 
+ 	BUF_INFO(PERF_KPC_THREAD_SAMPLE | DBG_FUNC_END, kpcd->running, kpcd->counterc);
++#else
++	(void)sample_config;
++	memset(kpcd, 0, sizeof(*kpcd));
++#endif
+ }
+ 
+ void
+ kperf_kpc_cpu_sample(struct kpcdata *kpcd, int sample_config)
+ {
++#if KPC
+ 	BUF_INFO(PERF_KPC_CPU_SAMPLE | DBG_FUNC_START, sample_config);
+ 
+ 	kpcd->running  = kpc_get_running();
+@@ -87,11 +97,16 @@ kperf_kpc_cpu_sample(struct kpcdata *kpcd, int sample_config)
+ 	}
+ 
+ 	BUF_INFO(PERF_KPC_CPU_SAMPLE | DBG_FUNC_END, kpcd->running, kpcd->counterc);
++#else
++	(void)sample_config;
++	memset(kpcd, 0, sizeof(*kpcd));
++#endif
+ }
+ 
+ void
+ kperf_kpc_config_log(const struct kpcdata *kpcd)
+ {
++#if KPC
+ 	BUF_DATA(PERF_KPC_CONFIG,
+ 	    kpcd->running,
+ 	    kpcd->counterc,
+@@ -117,6 +132,9 @@ kperf_kpc_config_log(const struct kpcdata *kpcd)
+ 		    kpcd->configv[i * 2 + 1] & 0xffffffffULL);
+ 	}
+ #endif /* !__LP64__ */
++#else
++	(void)kpcd;
++#endif
+ }
+ 
+ static void
+diff --git a/osfmk/kern/task.c b/osfmk/kern/task.c
+--- a/osfmk/kern/task.c
++++ b/osfmk/kern/task.c
+@@ -1510,7 +1510,9 @@ task_create_internal(
+ 
+ 	new_task->affinity_space = NULL;
+ 
++#if KPC
+ 	new_task->t_kpc = 0;
++#endif
+ 
+ 	new_task->pidsuspended = FALSE;
+ 	new_task->frozen = FALSE;
+diff --git a/osfmk/kperf/action.c b/osfmk/kperf/action.c
+--- a/osfmk/kperf/action.c
++++ b/osfmk/kperf/action.c
+@@ -290,11 +290,13 @@ kperf_sample_internal(struct kperf_sample *sbuf,
+ 		}
+ 	}
+ 
++#if KPC
+ 	if (sample_what & SAMPLER_PMC_THREAD) {
+ 		kperf_kpc_thread_sample(&(sbuf->kpcdata), sample_what);
+ 	} else if (sample_what & SAMPLER_PMC_CPU) {
+ 		kperf_kpc_cpu_sample(&(sbuf->kpcdata), sample_what);
+ 	}
++#endif
+ 
+ log_sample:
+ 	/* lookup the user tag, if any */
+@@ -365,6 +367,7 @@ log_sample:
+ 		}
+ 	}
+ 
++#if KPC
+ 	if (sample_what & SAMPLER_PMC_CONFIG) {
+ 		kperf_kpc_config_log(&(sbuf->kpcdata));
+ 	}
+@@ -373,6 +376,7 @@ log_sample:
+ 	} else if (sample_what & SAMPLER_PMC_CPU) {
+ 		kperf_kpc_cpu_log(&(sbuf->kpcdata));
+ 	}
++#endif
+ 
+ log_sample_end:
+ 	BUF_DATA(PERF_GEN_EVENT | DBG_FUNC_END, sample_what, on_idle_thread ? 1 : 0);
+diff --git a/osfmk/arm64/pcb.c b/osfmk/arm64/pcb.c
+--- a/osfmk/arm64/pcb.c
++++ b/osfmk/arm64/pcb.c
+@@ -180,7 +180,9 @@ machine_switch_context(
+ 		panic("machine_switch_context");
+ 	}
+ 
++#if KPC
+ 	kpc_off_cpu(old);
++#endif
+ 
+ 	machine_switch_pmap_and_extended_context(old, new);
+ 
+@@ -516,7 +518,9 @@ machine_stack_handoff(thread_t old,
+ 	}
+ #endif
+ 
++#if KPC
+ 	kpc_off_cpu(old);
++#endif
+ 
+ 	stack = machine_stack_detach(old);
+ #if CONFIG_STKSZ
