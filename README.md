@@ -1,43 +1,46 @@
 # Xiaomi Mi MIX 3 (`perseus`) — iOS 16.7.16 (`20H392`) UniXNU Port
 
-Complete, binary-free open-source repository for running **iOS 16.7.16 (`20H392`, XNU `8796.141.3`)** on **Xiaomi Mi MIX 3 (`perseus`, Snapdragon 845 / SDM845 / Adreno 630 / PM8998)** via [UniXNU](https://github.com/UniXNU/UniXNU) and [Mu-Silicium](https://github.com/Project-Silicium/Mu-Silicium) UEFI.
+**English** | [简体中文](README.zh-CN.md)
 
-> **Copyright & DMCA Policy ([THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)):** No Apple IPSW/kernelcache/dyld binaries and no Qualcomm/Xiaomi proprietary GPU firmware or binary DTB blobs are distributed in this repository. All required vendor/Apple files are fetched or extracted locally by the user from Apple CDN and their own device, then verified against `upstream.lock.json`.
+A fully open-source repository with no closed-source binary blobs, running **iOS 16.7.16 (`20H392`, XNU `8796.141.3`)** on **Xiaomi Mi MIX 3 (`perseus`, Snapdragon 845 / SDM845 / Adreno 630 / PM8998)** via [UniXNU](https://github.com/UniXNU/UniXNU) and [Mu-Silicium](https://github.com/Project-Silicium/Mu-Silicium) UEFI.
 
-👉 **完整从零复现与构建教程**：[**`docs/BUILD_FROM_ZERO.md`**](docs/BUILD_FROM_ZERO.md)
+> **Copyright & DMCA Policy ([THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)):** No Apple IPSW / kernelcache / dyld binaries and no Qualcomm or Xiaomi proprietary GPU firmware or binary DTB blobs are distributed in this repository. Users must extract the required files locally from Apple's official CDN or their own device, then verify them against `upstream.lock.json`.
 
-## Current Verified Status
+👉 **Full from-zero reproduction & build guide**: [**`docs/BUILD_FROM_ZERO.md`**](docs/BUILD_FROM_ZERO.md)
+
+## Current Hardware-Verified Progress
 
 | Subsystem | Source | Status & Notes |
 | --- | --- | --- |
-| **UEFI & DarwinBoot** | `external/uefi-perseus/`, `external/patches/uefi-perseus.patch`, `external/patches/unixnu-DarwinBoot.patch` | **Working** — boots into UniXNU / DarwinBoot with 1080x2340 GOP framebuffer |
-| **XNU Kernel & iOS 16 Profile** | `external/os-profiles/ios-16.7.16-20H392-unixnu/`, `external/patches/unixnu-core.patch` | **Working** — XNU `8796.141.3` with 4K page patches, prelinked kexts (`emit_prelink.py`), and early `/private/var` skeleton seeder |
-| **UFS Storage & APFS/HFS** | `package/PerseusUfs.cpp`, `package/PerseusPMGR.cpp` | **Working** — SDM845 UFS 3-window driver (`0-6G` OS, `6-10G` SystemOS, `10-12G` RW Data) |
-| **Display (`IOFramebuffer`)** | `package/PerseusGopDisplay.cpp`, `external/patches/unixnu-GopFramebuffer.patch` | **Working (CPU fallback)** — iOS 16 userland UI works cleanly with `--no-gpu` |
-| **Touchscreen** | `package/PerseusTouch.cpp`, `package/PerseusTouchHID.cpp` | **Verified on device** — SDM845 `TLMM_NORTH` GPIOs (`31`=IRQ, `32`=RST, `33`=SDA, `34`=SCL bit-bang I2C) driving STMicroelectronics FTM5 (`st,fts @ 0x49`) / FocalTech (`@ 0x38`) and 20H392 `IOHIDDevice` ABI |
-| **Physical Buttons** | `package/PerseusButtons.cpp` | **Verified on device** — read-only SDM845 SPMI v5 observer (`0x0e600000`) polling PM8998 PON (`kpdpwr` Power bit 0, `resin` Vol-Down bit 1) and GPIO 6 (`key_vol_up`), mapped to HID Consumer report ID 3 |
-| **GPU (Adreno 630 + Metal)** | `package/PerseusAdreno630.*`, `package/PerseusAdrenoClient.cpp`, `patches/mesa/`, `.github/workflows/build-gpu-plugin.yml` | **Hardware/KMD bring-up working; Metal WIP** — GMU boot, HFI handshake, SMMU, ZAP, IRQ & `cp-selftest` pass (`live A630 0x06030001`). Turnip + `NativeAdrenoMetal.bundle` connect from `mediaserverd`/`backboardd`; latest WC BO, cache invalidation, and iOS 16 `NBFunction`/`NBLibrary` SPI fixes are included |
+| **UEFI & Memory Map** | `external/uefi-perseus/`, `external/patches/uefi-perseus.patch` | **Verified on device** — boots UniXNU / DarwinBoot with physical GOP `1080×2340` (logical canvas `1125×2436 @3x`), unlocks **7.5 GiB usable RAM** (`0x1e0000000`), preserves stock TZ/PIL/Modem `no-map` regions |
+| **XNU Kernel & 8-Core SMP** | `external/os-profiles/ios-16.7.16-20H392-unixnu/` | **Verified on device** — XNU `8796.141.3` (4K pages, prelinked kexts), full **8-core SMP + foreground userland big-core preference (`cpu4..7`)** while kernel driver threads stay on little cores `cpu0..3`; `watchdogd` stability fix |
+| **CPU/GPU DVFS & Thermal** | `package/PerseusPMGR.cpp`, `native-smp-secondary.patch` | **Verified on device** — **20 Hz (50 ms) per-cluster load-based frequency scaling** across the full SDM845 OSM LUT (little `576–1766 MHz`, big `825–2803 MHz`), 300 ms touch boost, GPU idle scaling (`710 ↔ 257 MHz`), and `78°C / 72°C` thermal throttling |
+| **GPU (Adreno 630 + Metal)** | `package/PerseusAdreno630.*`, `package/PerseusAdrenoClient.cpp`, `patches/mesa/` | **Verified on device** — Adreno 630 kernel driver (`0x06030001`: GMU/HFI/SMMU/ZAP/IRQ, 256 MiB BO cap) + Turnip Vulkan + `NativeAdrenoMetal.bundle`; hardware-accelerated rendering works in `backboardd`, `SpringBoard`, and apps |
+| **Display & DPU Pipeline Flip** | `package/PerseusGopDisplay.cpp`, `unixnu-GopFramebuffer.patch` | **Verified on device** — GPU `scanout_opaque` scaling + **SDM845 DPU double-buffered hardware pipeline flip (`FB0`/`FB1`)** with zero latch timeouts; fixed stale-frame issue on screen blank; built-in status HUD (press `Vol+ & Vol-` together) |
+| **UFS Storage & APFS/HFS+** | `package/PerseusUfs.cpp` | **Verified on device** — SDM845 UFS 3-window driver (`0–6G` OS, `6–10G` SystemOS union mount, `10–12G` read-write HFS+ Data mounted at `/private/var`) |
+| **Touchscreen** | `package/PerseusTouch.cpp`, `package/PerseusTouchHID.cpp` | **Verified on device** — `TLMM_NORTH` GPIO bit-banged I2C (`31`=IRQ, `32`=RST, `33`=SDA, `34`=SCL) driving STMicroelectronics FTM5 (`@ 0x49`) / FocalTech (`@ 0x38`), adapted to the `20H392` `IOHIDDevice` ABI |
+| **Physical Buttons** | `package/PerseusButtons.cpp` | **Verified on device** — read-only SPMI v5 observer (`0x0e600000`) polling PM8998 PON (Power, Vol-Down) + GPIO 6 (Vol-Up), mapped to iOS HID Consumer reports |
 
-## Quick Start (Zero-to-Boot)
+### Work in Progress
 
-1. Bootstrap pinned `UniXNU`, submodules, `Mu-Silicium`, and apply all patches:
+- Further GPU `scanout_opaque` shader optimization (FP32 FMA / vectorized memory access)
+- Exposing the 32 hidden stock system apps (`/private/var/staged_system_apps`) and fixing Home Screen widgets (`bindfs_vget`)
+- Smooth lock-screen fade-out animation and clean in-iOS shutdown (avoiding HFS+ `Data` corruption)
+- Wireless connectivity and audio peripherals (Wi-Fi, Bluetooth, audio)
+
+## Quick Start
+
+1. Bootstrap pinned `UniXNU`, submodules, and `Mu-Silicium`, then apply all patches:
    ```bash
    git clone https://github.com/likeulike/perseus-ios16-port.git
    bash perseus-ios16-port/scripts/setup-workspace.sh .
    ```
-2. Follow [`docs/BUILD_FROM_ZERO.md`](docs/BUILD_FROM_ZERO.md) to:
-   - Extract your own MIX 3 `/vendor/firmware/a630_*` and stock `boot_dtb_1.dtb`
-   - Fetch Apple's official `20H392` IPSW via `unixnu fetch`
-   - Build UEFI + XNU kernel + `boot.img` + 3-window `userdata.simg`
-   - Flash `userdata` once and boot with `fastboot boot` (or `tools/boot-perseus.ps1`).
+2. Follow [`docs/BUILD_FROM_ZERO.md`](docs/BUILD_FROM_ZERO.md) to extract firmware and stock DTBs, fetch the `20H392` IPSW, build UEFI + XNU + `boot.img` + `userdata.simg`, flash `userdata` once, and boot via `fastboot boot` (or `tools/boot-perseus.ps1`).
 
 ## Repository Structure
 
-- `upstream.lock.json`: Exact pinned commits for `UniXNU`, submodules, and `Mu-Silicium`, plus Apple CDN IPSW info and Qualcomm A630 firmware SHA-256 verification checksums.
-- `package/`: Board drivers for Touch (`PerseusTouch.cpp`, `PerseusTouchHID.cpp`), Buttons (`PerseusButtons.cpp`), UFS (`PerseusUfs.cpp`), Display (`PerseusGopDisplay.cpp`), PMGR (`PerseusPMGR.cpp`), and Adreno 630 GPU/KMD (`PerseusAdreno630.*`, `PerseusAdrenoClient.cpp`).
-- `patches/`: Turnip A630 Mesa patch (`turnip-a6xx-emulate-8bit-16bit-ssbo.patch`) and XNU `perseus` patches.
-- `configs/`, `dts/`, `board.toml`, `feeds.toml`: `perseus` board configuration and defconfigs.
-- `scripts/`: Workspace bootstrap (`setup-workspace.sh`), kernel ABI binding (`build-perseus-pmgr.py`), firmware header generator (`gen-a630-fw-header.py`), ADT helper (`make-perseus-adt.py`), boot image packer (`build-gpu-bootimg.py`), and 3-window sparse userdata builder (`build-userdata-image.py`).
-- `.github/workflows/build-gpu-plugin.yml`: GitHub Actions workflow building `libvulkan_freedreno.dylib` (Turnip) and `NativeAdrenoMetal.bundle` for iOS 16.7.
-- `external/`: Companion changes outside `UniXNU-perseus` (`UniXNU-sdm845-common/`, `os-profiles/ios-16.7.16-20H392-unixnu/`, `uefi-perseus/`, and `patches/*.patch`).
-- `tools/boot-perseus.ps1`: Windows PowerShell helper that watches for Fastboot or ADB/TWRP recovery and boots the generated `boot.img` automatically.
+- `upstream.lock.json`: Pinned commits for `UniXNU`, submodules, and `Mu-Silicium`, plus IPSW info and A630 firmware SHA-256 checksums.
+- `package/`: Board kernel drivers (`PerseusTouch*`, `PerseusButtons`, `PerseusUfs`, `PerseusGopDisplay`, `PerseusPMGR`, `PerseusAdreno630*`, `PerseusAdrenoClient`).
+- `patches/`, `configs/`, `dts/`, `board.toml`, `feeds.toml`: Mesa Turnip and XNU patches plus `perseus` board configuration.
+- `scripts/`, `.github/workflows/build-gpu-plugin.yml`: Workspace setup, ABI/ADT/bootimg/userdata build scripts, and the GPU plugin CI workflow.
+- `external/`, `tools/boot-perseus.ps1`: Companion patches for external repositories and the Windows Fastboot/ADB boot helper.
