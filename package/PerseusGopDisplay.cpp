@@ -60,6 +60,7 @@ extern volatile uint32_t g_perseus_gpu_ddr_ok, g_perseus_gpu_irq_cnt;
 extern int32_t g_perseus_ap_last_rc;
 extern char g_perseus_touch_diag[160];
 extern char g_perseus_keys_diag[160];
+extern char g_perseus_batt_diag[96] __attribute__((weak_import));
 extern char g_perseus_gpu_diag[160];
 extern char g_perseus_gpu_diag2[160];
 extern char g_perseus_gpu_text[160];
@@ -501,7 +502,7 @@ extern "C" void perseus_diag_draw_overlay(const char *reason) {
              armcpu_core_timer[0], armcpu_core_timer[1], armcpu_core_timer[2], armcpu_core_timer[3],
              armcpu_core_timer[4], armcpu_core_timer[5], armcpu_core_timer[6], armcpu_core_timer[7]);
     snprintf(gHudLines[18], 96, "TCH: %.82s", g_perseus_touch_diag);
-    snprintf(gHudLines[19], 96, "KEY: %.82s", g_perseus_keys_diag);
+    snprintf(gHudLines[19], 96, "KEY: %.34s | BAT: %.46s", g_perseus_keys_diag, (&g_perseus_batt_diag ? g_perseus_batt_diag : "na"));
     {
         uint32_t rc = g_perseus_ufs_rd_cnt, wc = g_perseus_ufs_wr_cnt, sc = g_perseus_ufs_sy_cnt;
         uint32_t ra = rc ? (uint32_t)(g_perseus_ufs_rd_us / rc) : 0u;
@@ -688,6 +689,8 @@ extern "C" void native_legacy_display_static_init(void) __asm__("__GLOBAL__sub_I
 extern "C" void native_gop_presenter_static_init(void) __asm__("__GLOBAL__sub_I_NativeGOPPresenter.cpp");
 extern "C" void native_offline_accelerator_static_init(void) __asm__("__GLOBAL__sub_I_NativeOfflineAccelerator.cpp");
 extern "C" void perseus_adreno_client_static_init(void) __asm__("__GLOBAL__sub_I_PerseusAdrenoClient.cpp");
+extern "C" void perseus_battery_static_init(void) __asm__("__GLOBAL__sub_I_PerseusBattery.cpp");
+extern "C" void perseus_battery_start(void);
 extern "C" IOService *perseus_adreno_accelerator_allocate(void);
 extern "C" boolean_t PE_parse_boot_argn(const char *arg_string, void *arg_ptr, int max_arg);
 
@@ -723,6 +726,7 @@ static void perseus_gop_start_thread(void *, wait_result_t) {
     native_gop_presenter_static_init();
     native_offline_accelerator_static_init();
     perseus_adreno_client_static_init();
+    perseus_battery_static_init();
     kern_return_t mkr = OSMetaClass::postModLoad(handle);
     g_perseus_gop_premod_done = true;
     if (mkr != kOSReturnSuccess) {
@@ -730,6 +734,7 @@ static void perseus_gop_start_thread(void *, wait_result_t) {
         thread_terminate(current_thread());
         return;
     }
+    perseus_battery_start();
 
     PE_Video video = {};
     if (PE_current_console(&video) || !video.v_baseAddr || !video.v_width || !video.v_height) {

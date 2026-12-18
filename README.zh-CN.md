@@ -21,11 +21,12 @@
 | **显示与 DPU 4.0 硬件缩放** | `package/PerseusGopDisplay.cpp`, `unixnu-GopFramebuffer.patch` | **实机已验证** — **SDM845 DPU 4.0 VIG0 QSEED3 v1.3 硬件缩放（`1125×2436 → 1080×2340`）** + TE 锁存双缓冲流水线翻页（`FB0`/`FB1`，`0x00C00000` 步幅），**7 帧锁屏平滑渐暗动画**，**息屏全帧纯黑清屏**（消除底部 Dock 残影），以及 **60 FPS 零闪烁内置诊断 HUD**（同时按 `音量+ & 音量-`，翻页锁存前直写后缓冲并支持实时抓取 `__DATA,__crash_info`） |
 | **UFS 存储与 APFS/HFS+** | `package/PerseusUfs.cpp` | **实机已验证** — SDM845 UFS 三窗口驱动（`0–6G` OS、`6–10G` SystemOS 联合挂载、`10–12G` 可写 HFS+ Data 挂载于 `/private/var`），支持写缓存状态上报与关机同步刷盘 |
 | **触摸屏** | `package/PerseusTouch.cpp`, `package/PerseusTouchHID.cpp` | **实机已验证** — `TLMM_NORTH` GPIO 模拟 I2C（`31`=IRQ、`32`=RST、`33`=SDA、`34`=SCL）驱动 STMicro FTM5（`@ 0x49`）/ FocalTech（`@ 0x38`），适配 20H392 `IOHIDDevice` ABI |
-| **实体按键** | `package/PerseusButtons.cpp` | **实机已验证** — 只读 SPMI v5 监听（`0x0e600000`）轮询 PM8998 PON（电源、音量下）+ GPIO 6（音量上），映射为 iOS HID Consumer 报告 |
+| **电池与充电管理** | `package/PerseusBattery.cpp`, `package/PerseusSpmi.h` | **实机已验证** — 苹果原生 **`AppleHDQGasGaugeControl : PerseusBattery : IOPMPowerSource`** + `AppleHDQGasGaugeControlUserClient`（4 KiB 共享环形缓冲区 + selector `2`/`3`/`8`），经共享带锁 SPMI v5 监听通道（`0x0e600000`）纯只读采集 **PMI8998（`SID 2`）FG Gen3**（`0x240`/`0x241`：真实电量 SOC、电压 `VBATT`、带符号电流 `IBATT`、11 位温度 `BATT_TEMP`）与 **SMB2**（`0x210`/`0x213`/`0x214`/`0x216`：USB 有线与 Qi 无线 DC 接入、APSD/ICL）；200 ms 插拔快检（拔线 ~0.3–0.4 秒响应，小米原装充电器与电脑 USB-A 均零闪烁）并在 HUD 显示实时 `BAT:` 遥测 |
+| **实体按键** | `package/PerseusButtons.cpp`, `package/PerseusSpmi.h` | **实机已验证** — 共享 `IOLock` 保护的只读 SPMI v5 监听（`0x0e600000`）轮询 PM8998 PON（电源、音量下）+ GPIO 6（音量上），映射为 iOS HID Consumer 报告 |
 
 ### 正在推进中的工作
 
-- **电池电量计与充电管理**（SPMI v5 直读 PMI8998 FG Gen3 + SMB2 接入 `IOPMPowerSource` / `AppleHDQGasGaugeControl`）
+- 电池健康标定信息（「设置 → 电池健康与充电」最大容量显示）
 - 含 HEIC 资源的收藏壁纸卡片（`7400.WWDC_2022` / `7420.Clownfish`）
 - DPU 零拷贝直出（`dpu-scanout=2`）与硬件 VBlank 中断
 - 精简 `kernel_args` 启动参数余量（`BOOT_LINE_LENGTH = 608`）
@@ -43,7 +44,7 @@
 ## 仓库目录结构
 
 - `upstream.lock.json`：`UniXNU`、子模块与 `Mu-Silicium` 的提交锁定信息、IPSW 信息与 A630 固件 SHA-256 校验值。
-- `package/`：板级内核驱动（`PerseusTouch*`、`PerseusButtons`、`PerseusUfs`、`PerseusGopDisplay`、`PerseusPMGR`、`PerseusAdreno630*`、`PerseusAdrenoClient`）。
+- `package/`：板级内核驱动（`PerseusTouch*`、`PerseusButtons`、`PerseusBattery`、`PerseusSpmi.h`、`PerseusUfs`、`PerseusGopDisplay`、`PerseusPMGR`、`PerseusAdreno630*`、`PerseusAdrenoClient`）。
 - `patches/`、`configs/`、`dts/`、`board.toml`、`feeds.toml`：Mesa Turnip 与 XNU 补丁及 `perseus` 板级配置。
 - `scripts/`、`.github/workflows/build-gpu-plugin.yml`：工作区初始化、ABI/ADT/bootimg/userdata 构建脚本与 GPU 插件 CI 工作流。
 - `external/`、`tools/boot-perseus.ps1`：外部仓库配套补丁与 Windows Fastboot/ADB 引导辅助脚本。

@@ -277,6 +277,8 @@ touch_hid_o = OUT / 'PerseusTouchHID.o'
 touch_hid_late_o = OUT / 'PerseusTouchHID.late.o'
 touch_o = OUT / 'PerseusTouch.o'
 buttons_o = OUT / 'PerseusButtons.o'
+battery_o = OUT / 'PerseusBattery.o'
+battery_late_o = OUT / 'PerseusBattery.late.o'
 adreno_o = OUT / 'PerseusAdreno630.o'
 adreno_client_o = OUT / 'PerseusAdrenoClient.o'
 adreno_client_late_o = OUT / 'PerseusAdrenoClient.late.o'
@@ -298,6 +300,7 @@ subprocess.check_call(['python3', str(DEVICE / 'scripts/gen-a630-fw-header.py'),
 compile_cpp(DEVICE / 'package/PerseusTouchHID.cpp', touch_hid_o, ['-I', str(OUT), '-I', str(ROOT / '.cache/xnu-work/iokit'), '-I', str(ROOT / '.cache/xnu-work/osfmk')])
 compile_cpp(DEVICE / 'package/PerseusTouch.cpp', touch_o, ['-I', str(OUT), '-I', str(ROOT / '.cache/xnu-work/osfmk')])
 compile_cpp(DEVICE / 'package/PerseusButtons.cpp', buttons_o, ['-I', str(OUT), '-I', str(ROOT / '.cache/xnu-work/osfmk')])
+compile_cpp(DEVICE / 'package/PerseusBattery.cpp', battery_o, ['-I', str(OUT), '-I', str(DEVICE / 'package'), '-I', str(ROOT / '.cache/xnu-work/iokit'), '-I', str(ROOT / '.cache/xnu-work/osfmk')])
 adreno_inc = ['-I', str(OUT), '-I', str(UNIXNU_ROOT / 'drivers/Adreno740'), '-I', str(ROOT / '.cache/xnu-work/iokit'), '-I', str(ROOT / '.cache/xnu-work/osfmk')]
 compile_cpp(DEVICE / 'package/PerseusAdreno630.cpp', adreno_o, adreno_inc)
 compile_cpp(DEVICE / 'package/PerseusAdrenoClient.cpp', adreno_client_o, adreno_inc)
@@ -475,11 +478,12 @@ defer_macho_init(acc_o, acc_late_o, '__GLOBAL__sub_I_NativeOfflineAccelerator.cp
 defer_macho_init(aes_o, aes_late_o, '__GLOBAL__sub_I_NativeAES.cpp')
 defer_macho_init(touch_hid_o, touch_hid_late_o, '__GLOBAL__sub_I_PerseusTouchHID.cpp')
 defer_macho_init(adreno_client_o, adreno_client_late_o, '__GLOBAL__sub_I_PerseusAdrenoClient.cpp')
+defer_macho_init(battery_o, battery_late_o, '__GLOBAL__sub_I_PerseusBattery.cpp')
 
 archive.unlink(missing_ok=True)
 subprocess.check_call([
     'llvm-ar', 'rcs', str(archive),
     str(pmgr_o), str(base_late_o), str(ufs_late_o), str(aks_late_o),
-    str(gop_bridge_o), str(thread_diag_o), str(nld_late_o), str(ngp_late_o), str(acc_late_o), str(aes_late_o), str(touch_hid_late_o), str(touch_o), str(buttons_o), str(adreno_o), str(adreno_client_late_o), str(bind_o),
+    str(gop_bridge_o), str(thread_diag_o), str(nld_late_o), str(ngp_late_o), str(acc_late_o), str(aes_late_o), str(touch_hid_late_o), str(touch_o), str(buttons_o), str(battery_late_o), str(adreno_o), str(adreno_client_late_o), str(bind_o),
 ])
 print(f'Built {archive} (100% Pure UniXNU: PMGR + PerseusUfs + AppleKeyStoreState + GopFramebuffer 20H392, {len(bindings)} bindings)')

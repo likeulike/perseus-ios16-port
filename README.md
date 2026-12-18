@@ -21,11 +21,12 @@ A fully open-source repository with no closed-source binary blobs, running **iOS
 | **Display & DPU 4.0 Hardware Scaling** | `package/PerseusGopDisplay.cpp`, `unixnu-GopFramebuffer.patch` | **Verified on device** — **SDM845 DPU 4.0 VIG0 QSEED3 v1.3 hardware scaling (`1125×2436 → 1080×2340`)** + TE-latched double-buffered pipeline flip (`FB0`/`FB1`, `0x00C00000` slot stride), **smooth 7-frame lock-screen fade-out**, **full-frame pure-black screen-off blanking** (zero bottom Dock ghosting), and **60 FPS zero-flicker diagnostic HUD** (`Vol+ & Vol-`, blitted pre-latch with live `__DATA,__crash_info` capture) |
 | **UFS Storage & APFS/HFS+** | `package/PerseusUfs.cpp` | **Verified on device** — SDM845 UFS 3-window driver (`0–6G` OS, `6–10G` SystemOS union mount, `10–12G` read-write HFS+ Data mounted at `/private/var`) with write-cache state reporting and synchronous shutdown flush |
 | **Touchscreen** | `package/PerseusTouch.cpp`, `package/PerseusTouchHID.cpp` | **Verified on device** — `TLMM_NORTH` GPIO bit-banged I2C (`31`=IRQ, `32`=RST, `33`=SDA, `34`=SCL) driving STMicroelectronics FTM5 (`@ 0x49`) / FocalTech (`@ 0x38`), adapted to the `20H392` `IOHIDDevice` ABI |
-| **Physical Buttons** | `package/PerseusButtons.cpp` | **Verified on device** — read-only SPMI v5 observer (`0x0e600000`) polling PM8998 PON (Power, Vol-Down) + GPIO 6 (Vol-Up), mapped to iOS HID Consumer reports |
+| **Battery & Charging** | `package/PerseusBattery.cpp`, `package/PerseusSpmi.h` | **Verified on device** — native **`AppleHDQGasGaugeControl : PerseusBattery : IOPMPowerSource`** + `AppleHDQGasGaugeControlUserClient` (4 KiB shared ring + selectors `2`/`3`/`8`), reading **PMI8998 (`SID 2`) FG Gen3** (`0x240`/`0x241`: real SOC, `VBATT`, signed `IBATT`, 11-bit `BATT_TEMP`) and **SMB2** (`0x210`/`0x213`/`0x214`/`0x216`: wired USB + Qi wireless DC, APSD/ICL) over shared `IOLock`-protected SPMI v5 observer (`0x0e600000`); 200 ms fast plug/unplug detection (~0.3–0.4 s unplug, zero-flicker across Xiaomi charger & PC USB-A) and live HUD `BAT:` telemetry |
+| **Physical Buttons** | `package/PerseusButtons.cpp`, `package/PerseusSpmi.h` | **Verified on device** — shared `IOLock`-protected read-only SPMI v5 observer (`0x0e600000`) polling PM8998 PON (Power, Vol-Down) + GPIO 6 (Vol-Up), mapped to iOS HID Consumer reports |
 
 ### Work in Progress
 
-- **Battery & Charging** (`IOPMPowerSource` / `AppleHDQGasGaugeControl` via PMI8998 FG Gen3 & SMB2 over SPMI v5)
+- Battery Health calibration profile (`Maximum Capacity` in Settings → Battery Health)
 - HEIC-backed Collections cards (`7400.WWDC_2022` / `7420.Clownfish`)
 - DPU zero-copy scanout (`dpu-scanout=2`) and hardware VBlank IRQ
 - Trimming `kernel_args` headroom (`BOOT_LINE_LENGTH = 608`)
@@ -43,7 +44,7 @@ A fully open-source repository with no closed-source binary blobs, running **iOS
 ## Repository Structure
 
 - `upstream.lock.json`: Pinned commits for `UniXNU`, submodules, and `Mu-Silicium`, plus IPSW info and A630 firmware SHA-256 checksums.
-- `package/`: Board kernel drivers (`PerseusTouch*`, `PerseusButtons`, `PerseusUfs`, `PerseusGopDisplay`, `PerseusPMGR`, `PerseusAdreno630*`, `PerseusAdrenoClient`).
+- `package/`: Board kernel drivers (`PerseusTouch*`, `PerseusButtons`, `PerseusBattery`, `PerseusSpmi.h`, `PerseusUfs`, `PerseusGopDisplay`, `PerseusPMGR`, `PerseusAdreno630*`, `PerseusAdrenoClient`).
 - `patches/`, `configs/`, `dts/`, `board.toml`, `feeds.toml`: Mesa Turnip and XNU patches plus `perseus` board configuration.
 - `scripts/`, `.github/workflows/build-gpu-plugin.yml`: Workspace setup, ABI/ADT/bootimg/userdata build scripts, and the GPU plugin CI workflow.
 - `external/`, `tools/boot-perseus.ps1`: Companion patches for external repositories and the Windows Fastboot/ADB boot helper.
