@@ -1,0 +1,27 @@
+--- a/bsd/kern/kern_shutdown.c
++++ b/bsd/kern/kern_shutdown.c
+@@ -173,6 +173,8 @@
+ extern int vm_swapfile_gc_thread_running;
+ extern uint32_t cl_sparse_push_error;
+ 
++extern void perseus_ufs_sync_now(void) __attribute__((weak_import));
++
+ int
+ reboot_kernel(int howto, char *message)
+ {
+@@ -272,6 +274,15 @@
+ 			vfs_unmountall(TRUE);
+ 			halt_log_enter("vfs_unmountall", 0, mach_absolute_time() - startTime);
+ 		}
++
++		/* Perseus: RW /private/var HFS+ is now cleanly unmounted; flush UFS cache
++		 * and skip hanging TerminateDEXTs / RO union-rootfs vfs_unmountall(FALSE). */
++		sync((proc_t)NULL, (void *)NULL, (int *)NULL);
++		if (perseus_ufs_sync_now) {
++			perseus_ufs_sync_now();
++		}
++		delay_for_interval(100, 1000 * 1000);
++		goto force_reboot;
+ 
+ 		IOSystemShutdownNotification(howto, kIOSystemShutdownNotificationTerminateDEXTs);
+ 

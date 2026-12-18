@@ -362,6 +362,7 @@ bool AGXDeviceUserClient::initWithTask(task_t owningTask, void *securityID, UInt
     lock_ = IOLockAlloc();
     if (!lock_) return false;
     pid_ = proc_selfpid();
+    { char pn[32] = {}; proc_selfname(pn, sizeof(pn)); if (strcmp(pn, "mediaserverd") == 0) { IOLockFree(lock_); lock_ = nullptr; return false; } }
     if (handoffOnly_) return true;
     bos_ = IONewData(BoSlot, kInitialBoCap);
     if (!bos_) return false;
@@ -392,6 +393,8 @@ BoSlot *AGXDeviceUserClient::findBoByToken(uint32_t token) {
     return (s.used && s.token == token) ? &s : nullptr;
 }
 
+extern "C" void perseus_adreno_vm_unmap_batch(const uint64_t *iovas, const uint64_t *bytes, uint32_t count);
+
 void AGXDeviceUserClient::drainRetiredLocked(bool waitAll) {
     if (retiredCount_ == 0) return;
     if (waitAll) {
@@ -407,29 +410,43 @@ void AGXDeviceUserClient::drainRetiredLocked(bool waitAll) {
             IOLockLock(lock_);
         }
     }
-    uint32_t keep = 0;
-    for (uint32_t i = 0; i < retiredCount_; i++) {
-        RetiredBo &r = retired_[i];
-        if (waitAll || r.fence == 0 || perseus_adreno_fence_done(r.fence)) {
-            if (r.iova && r.bytes) {
-                perseus_adreno_vm_unmap(r.iova, r.bytes);
-                perseus_adreno_iova_free(r.iova, r.bytes);
+    for (;;) {
+        RetiredBo ready[64];
+        uint32_t nReady = 0, keep = 0;
+        for (uint32_t i = 0; i < retiredCount_; i++) {
+            RetiredBo &r = retired_[i];
+            if (nReady < 64u && (waitAll || r.fence == 0 || perseus_adreno_fence_done(r.fence))) {
+                ready[nReady++] = r;
+            } else {
+                retired_[keep++] = r;
             }
-            if (r.md) {
-                r.md->complete();
-                r.md->release();
-            }
-        } else {
-            retired_[keep++] = r;
         }
+        retiredCount_ = keep;
+        if (nReady == 0) break;
+        IOLockUnlock(lock_);
+        uint64_t uIova[64], uBytes[64];
+        uint32_t uCount = 0;
+        for (uint32_t i = 0; i < nReady; i++) {
+            if (ready[i].iova && ready[i].bytes) { uIova[uCount] = ready[i].iova; uBytes[uCount] = ready[i].bytes; uCount++; }
+        }
+        if (uCount > 0) {
+            perseus_adreno_vm_unmap_batch(uIova, uBytes, uCount);
+            for (uint32_t i = 0; i < uCount; i++) perseus_adreno_iova_free(uIova[i], uBytes[i]);
+        }
+        for (uint32_t i = 0; i < nReady; i++) {
+            if (ready[i].md) { ready[i].md->complete(); ready[i].md->release(); }
+        }
+        IOLockLock(lock_);
+        if (nReady < 64u) break;
     }
-    retiredCount_ = keep;
 }
 
 void AGXDeviceUserClient::releaseSlot(BoSlot &s) {
     if (!s.used) return;
-    if (s.imported && importedCount_ > 0) importedCount_--;
-    if (s.mapped && s.lastFence && !perseus_adreno_fence_done(s.lastFence)) {
+    BoSlot slot = s;
+    memset(&s, 0, sizeof(s));
+    if (slot.imported && importedCount_ > 0) importedCount_--;
+    if (slot.mapped && slot.lastFence && !perseus_adreno_fence_done(slot.lastFence)) {
         drainRetiredLocked(false);
         if (retiredCount_ >= kMaxRetiredBos) {
             uint64_t wf = retired_[0].fence;
@@ -439,24 +456,21 @@ void AGXDeviceUserClient::releaseSlot(BoSlot &s) {
             drainRetiredLocked(false);
         }
         if (retiredCount_ < kMaxRetiredBos) {
-            retired_[retiredCount_++] = { s.iova, s.bytes, s.lastFence, s.md };
-            memset(&s, 0, sizeof(s));
+            retired_[retiredCount_++] = { slot.iova, slot.bytes, slot.lastFence, slot.md };
             return;
         }
-        uint64_t wf = s.lastFence;
+        uint64_t wf = slot.lastFence;
         IOLockUnlock(lock_);
         perseus_adreno_wait_fence(wf, 500000000ULL);
         IOLockLock(lock_);
     }
-    if (s.mapped) {
-        perseus_adreno_vm_unmap(s.iova, s.bytes);
-        perseus_adreno_iova_free(s.iova, s.bytes);
+    IOLockUnlock(lock_);
+    if (slot.mapped) {
+        perseus_adreno_vm_unmap(slot.iova, slot.bytes);
+        perseus_adreno_iova_free(slot.iova, slot.bytes);
     }
-    if (s.md) {
-        s.md->complete();
-        s.md->release();
-    }
-    memset(&s, 0, sizeof(s));
+    if (slot.md) { slot.md->complete(); slot.md->release(); }
+    IOLockLock(lock_);
 }
 
 void AGXDeviceUserClient::cleanupAll() {

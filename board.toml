@@ -31,7 +31,7 @@ archives = [
   "component:ArmCpu",
   "build-mockfs-fixture.py",
   "build-libpthread-kernel.py",
-  "/home/unixnu/work/UniXNU-perseus/scripts/build-perseus-pmgr.py",
+  "scripts/../../perseus-ios16-port/scripts/build-perseus-pmgr.py",
 ]
 
 [firmware]
@@ -80,7 +80,7 @@ loader = "firmware"
 title = "perseus: UniXNU XNU bring-up"
 dram_size = "0x1f0000000"
 panic_screen = false
-kernel_args = ["-v", "serial=0", "debug=0x14e", "dk=0", "cpus=8", "smp=1", "armcpu-self-ipi=1", "ignition_level=1", "launchd_unsecure_cache=1", "kt_fixed_zones=120", "-no_slto_panic", "use_contiguous_hint=0", "sched_preemption_disable_debug_mode=0", "interrupt-masked-debug-mode=0", "validation_disables=0x11040", "wdt=-1", "offline-legacy-register=1", "offline-legacy-gop=1", "offline-legacy-pm=1", "offline-legacy-validate=1", "offline-legacy-transfer=1", "offline-legacy-cpu-present=1", "offline-legacy-phase=4", "vsync=60", "vsync-fixed=1", "owner-dataprotect=1", "fb-gpu=1", "early-retire=1", "fb-wc=1", "offline-legacy-logical-w=1125", "offline-legacy-logical-h=2436", "gpu-prime=0"]
+kernel_args = ["-v", "serial=0", "debug=0x14e", "dk=0", "cpus=8", "smp=1", "armcpu-self-ipi=1", "ignition_level=1", "launchd_unsecure_cache=1", "kt_fixed_zones=120", "-no_slto_panic", "use_contiguous_hint=0", "sched_preemption_disable_debug_mode=0", "interrupt-masked-debug-mode=0", "validation_disables=0x11040", "wdt=-1", "offline-legacy-register=1", "offline-legacy-gop=1", "offline-legacy-pm=1", "offline-legacy-validate=1", "offline-legacy-transfer=1", "offline-legacy-cpu-present=1", "offline-legacy-phase=4", "vsync=60", "vsync-fixed=1", "owner-dataprotect=1", "fb-gpu=1", "early-retire=1", "fb-wc=1", "offline-legacy-logical-w=1125", "offline-legacy-logical-h=2436", "staged-apps=1"]
 
 [payload.adt]
 tool = "scripts/make-perseus-adt.py"

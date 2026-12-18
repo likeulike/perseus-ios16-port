@@ -87,7 +87,8 @@
 +			    desc ? desc : "");
 +		}
 +	}
- 	if (p->p_crash_behavior != 0 || p == initproc) {
+-	if (p->p_crash_behavior != 0 || p == initproc) {
++	if ((p->p_crash_behavior != 0 && strcmp(p->p_comm, "watchdogd") != 0) || p == initproc) {
  		proc_handle_critical_exit(p, rv);
  	}
 --- a/bsd/vfs/vfs_syscalls.c

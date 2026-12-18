@@ -13,19 +13,20 @@ A fully open-source repository with no closed-source binary blobs, running **iOS
 | Subsystem | Source | Status & Notes |
 | --- | --- | --- |
 | **UEFI & Memory Map** | `external/uefi-perseus/`, `external/patches/uefi-perseus.patch` | **Verified on device** — boots UniXNU / DarwinBoot with physical GOP `1080×2340` (logical canvas `1125×2436 @3x`), unlocks **7.5 GiB usable RAM** (`0x1e0000000`), preserves stock TZ/PIL/Modem `no-map` regions |
-| **XNU Kernel & 8-Core SMP** | `external/os-profiles/ios-16.7.16-20H392-unixnu/` | **Verified on device** — XNU `8796.141.3` (4K pages, prelinked kexts), full **8-core SMP + foreground userland big-core preference (`cpu4..7`)** while kernel driver threads stay on little cores `cpu0..3`; `watchdogd` stability fix |
-| **CPU/GPU DVFS & Thermal** | `package/PerseusPMGR.cpp`, `native-smp-secondary.patch` | **Verified on device** — **20 Hz (50 ms) per-cluster load-based frequency scaling** across the full SDM845 OSM LUT (little `576–1766 MHz`, big `825–2803 MHz`), 300 ms touch boost, GPU idle scaling (`710 ↔ 257 MHz`), and `78°C / 72°C` thermal throttling |
-| **GPU (Adreno 630 + Metal)** | `package/PerseusAdreno630.*`, `package/PerseusAdrenoClient.cpp`, `patches/mesa/` | **Verified on device** — Adreno 630 kernel driver (`0x06030001`: GMU/HFI/SMMU/ZAP/IRQ, 256 MiB BO cap) + Turnip Vulkan + `NativeAdrenoMetal.bundle`; hardware-accelerated rendering works in `backboardd`, `SpringBoard`, and apps |
-| **Display & DPU Pipeline Flip** | `package/PerseusGopDisplay.cpp`, `unixnu-GopFramebuffer.patch` | **Verified on device** — GPU `scanout_opaque` scaling + **SDM845 DPU double-buffered hardware pipeline flip (`FB0`/`FB1`)** with zero latch timeouts; fixed stale-frame issue on screen blank; built-in status HUD (press `Vol+ & Vol-` together) |
-| **UFS Storage & APFS/HFS+** | `package/PerseusUfs.cpp` | **Verified on device** — SDM845 UFS 3-window driver (`0–6G` OS, `6–10G` SystemOS union mount, `10–12G` read-write HFS+ Data mounted at `/private/var`) |
+| **XNU Kernel, 8-Core SMP & Clean Shutdown** | `external/os-profiles/ios-16.7.16-20H392-unixnu/` | **Verified on device** — XNU `8796.141.3` (4K pages, prelinked kexts), full **8-core SMP + foreground userland big-core preference (`cpu4..7`)** while kernel drivers stay on little cores (`cpu0..3`); `watchdogd` stability fix; **clean in-iOS shutdown** (`perseus-clean-shutdown.patch` + UFS flush) preventing HFS+ `Data` corruption; crash-looping daemon suppression (`.perseus-disabled-v4`) |
+| **Stock System Apps & Widgets** | `perseus-early-mounts.patch`, `perseus-bindfs-widgets.patch`, `board.toml` | **Verified on device** — **32+ stock iOS system apps** exposed from `/private/var/staged_system_apps` (`staged-apps=1`) and **Home Screen widgets** working and persisting across reboots via deterministic `bindfs` `fsid`/`vol-uuid` and `bindfs_vget` |
+| **CPU/GPU DVFS & Thermal** | `package/PerseusPMGR.cpp`, `package/PerseusAdreno630.cpp`, `native-smp-secondary.patch` | **Verified on device** — **20 Hz (50 ms) per-cluster real-load frequency scaling** across the full SDM845 OSM LUT (little `576–1766 MHz`, big `825–2803 MHz`), 300 ms touch boost, mainline-style **Adreno 630 DCVS** (3-window busy ratio + 400 ms idle hysteresis, `710 ↔ 342/257 MHz`), and `78°C / 72°C` thermal throttling |
+| **GPU (Adreno 630 + Metal)** | `package/PerseusAdreno630.*`, `package/PerseusAdrenoClient.cpp`, `.github/workflows/build-gpu-plugin.yml`, `patches/mesa/` | **Verified on device** — Adreno 630 KMD (`0x06030001`: GMU/HFI/SMMU/ZAP/IRQ, 256 MiB BO cap, **batched VM unmap + single TLB invalidate**, lock-free BO retirement) + Turnip Vulkan + `NativeAdrenoMetal.bundle` (MSAA resolve render-target guard & `mediaserverd` exclusion); smooth hardware-accelerated rendering across Home Screen, **Control Center**, **App Switcher**, and apps |
+| **Display & DPU 4.0 Hardware Scaling** | `package/PerseusGopDisplay.cpp`, `unixnu-GopFramebuffer.patch` | **Verified on device** — **SDM845 DPU 4.0 VIG0 QSEED3 v1.3 hardware scaling (`1125×2436 → 1080×2340`)** + TE-latched double-buffered pipeline flip (`FB0`/`FB1`, `0x00C00000` slot stride), **smooth 7-frame lock-screen fade-out**, safe GR0 SMMU geometry probe, and built-in status HUD (`Vol+ & Vol-`) |
+| **UFS Storage & APFS/HFS+** | `package/PerseusUfs.cpp` | **Verified on device** — SDM845 UFS 3-window driver (`0–6G` OS, `6–10G` SystemOS union mount, `10–12G` read-write HFS+ Data mounted at `/private/var`) with write-cache state reporting and synchronous shutdown flush |
 | **Touchscreen** | `package/PerseusTouch.cpp`, `package/PerseusTouchHID.cpp` | **Verified on device** — `TLMM_NORTH` GPIO bit-banged I2C (`31`=IRQ, `32`=RST, `33`=SDA, `34`=SCL) driving STMicroelectronics FTM5 (`@ 0x49`) / FocalTech (`@ 0x38`), adapted to the `20H392` `IOHIDDevice` ABI |
 | **Physical Buttons** | `package/PerseusButtons.cpp` | **Verified on device** — read-only SPMI v5 observer (`0x0e600000`) polling PM8998 PON (Power, Vol-Down) + GPIO 6 (Vol-Up), mapped to iOS HID Consumer reports |
 
 ### Work in Progress
 
-- Further GPU `scanout_opaque` shader optimization (FP32 FMA / vectorized memory access)
-- Exposing the 32 hidden stock system apps (`/private/var/staged_system_apps`) and fixing Home Screen widgets (`bindfs_vget`)
-- Smooth lock-screen fade-out animation and clean in-iOS shutdown (avoiding HFS+ `Data` corruption)
+- Wallpaper rendering fix (default HEIC wallpaper / `AegirPoster` compatibility)
+- DPU zero-copy scanout (`dpu-scanout=2`) and hardware VBlank IRQ
+- Trimming `kernel_args` headroom (`BOOT_LINE_LENGTH = 608`)
 - Wireless connectivity and audio peripherals (Wi-Fi, Bluetooth, audio)
 
 ## Quick Start

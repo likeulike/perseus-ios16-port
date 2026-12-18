@@ -348,6 +348,9 @@ static int perseus_pon_write8(uint8_t reg, uint8_t val) {
     return -2;
 }
 
+extern "C" void perseus_ufs_sync_now(void) __attribute__((weak_import));
+extern "C" void perseus_dpu_blank_now(void) __attribute__((weak_import));
+
 static void perseus_hw_reset_cascade(bool shutdown) {
     static volatile uint32_t sCascadeOnce = 0;
     if (__atomic_exchange_n(&sCascadeOnce, 1u, __ATOMIC_ACQ_REL) != 0u) return;
@@ -373,21 +376,27 @@ static void perseus_hw_reset_cascade(bool shutdown) {
                   (unsigned)gPonApid, (unsigned)gPonOwner, pre5a, post5a, pre5b, post5b, w1, w2, w3);
 
     if (shutdown) {
-        // For clean power-off, invoke PSCI SYSTEM_OFF FIRST before any PS_HOLD or reboot SMCs!
-        rebootBannerf(3, "B: TRY PSCI SYSTEM_OFF (0x84000008)...");
+        rebootBannerf(3, "B: TRY PSCI SYSTEM_OFF + SCM OFF...");
         uint64_t po = perseus_psci_smc(kPsciSystemOffFid, 0ULL);
         delay(50000);
+        (void)perseus_psci_smc(0xC2000109ULL, 0ULL);
+        delay(30000);
         uint64_t s0 = perseus_psci_smc(0xC2000901ULL, 0ULL);
         delay(30000);
         (void)perseus_psci_smc(0x82000901ULL, 0ULL);
         delay(30000);
-        if (gPsHoldBase) {
+        if (gPsHoldBase && ((gPonOwner == 0u && post5a == 0x04u) || pre5a == 0x04u)) {
             *(volatile uint32_t *)gPsHoldBase = 0u;
             __asm__ volatile("dsb sy" ::: "memory");
             delay(150000);
         }
-        rebootBannerf(4, "B: OFF PSCI=%llx SCM=%llx", (unsigned long long)(po & 0xffffffffULL), (unsigned long long)(s0 & 0xffffffffULL));
-        return;
+        rebootBannerf(4, "B: SAFE HALT (PSCI=%llx SCM=%llx 5a=%02x)",
+                      (unsigned long long)(po & 0xffffffffULL),
+                      (unsigned long long)(s0 & 0xffffffffULL),
+                      (unsigned)(gPonOwner == 0u ? post5a : pre5a));
+        delay(300000);
+        if (&perseus_dpu_blank_now) perseus_dpu_blank_now();
+        for (;;) { __asm__ volatile("wfi"); }
     }
 
     // Stage B: Direct MPM_PS_HOLD deassert (0x0c264000 = 0)
@@ -453,11 +462,13 @@ static int perseus_halt_restart(unsigned int type) {
     switch (type) {
     case kPEHaltCPU:
     case kPEUPSDelayHaltCPU:
+        if (&perseus_ufs_sync_now) perseus_ufs_sync_now();
         perseus_hw_reset_cascade(true);
         return -1;
     case kPERestartCPU:
     case kPEPanicRestartCPU:
     case kPEPanicRestartCPUNoCallouts:
+        if (&perseus_ufs_sync_now) perseus_ufs_sync_now();
         perseus_hw_reset_cascade(false);
         return -1;
     case kPEPanicSync:
@@ -473,17 +484,20 @@ static int perseus_halt_restart(unsigned int type) {
 }
 
 extern "C" int sync(void *p, void *uap, int *retval);
+extern "C" int reboot_kernel(int howto, char *message);
 
 static void perseus_sync_reboot_thread(void *, wait_result_t) {
-    rebootBannerf(1, "1/2 SYNCING VFS + UFS CACHE (x2)...");
+    rebootBannerf(1, "SAFE REBOOT: CLEAN VFS UNMOUNT + UFS SYNC...");
+    /* Route through reboot_kernel so /private/var (journaled HFS+) is cleanly
+     * unmounted and checkpointed (perseus-clean-shutdown.patch skips TerminateDEXTs
+     * and jumps to force_reboot). Without the unmount, HFS+ metadata only lives
+     * in its journal and the boot-time dirty-bit clear would drop app metadata. */
+    (void)reboot_kernel(0, (char *)"perseus-clean-reboot");
+    /* Fallback if the shutdown path refused (e.g. already shutting down). */
     int dummy = 0;
     (void)sync(nullptr, nullptr, &dummy);
     if (&perseus_ufs_sync_now) perseus_ufs_sync_now();
-    IOSleep(150);
-    (void)sync(nullptr, nullptr, &dummy);
-    if (&perseus_ufs_sync_now) perseus_ufs_sync_now();
-    IOSleep(150);
-    rebootBannerf(1, "2/2 SYNC OK -> DIRECT HW RESET CASCADE");
+    IOSleep(100);
     perseus_hw_reset_cascade(false);
     thread_terminate(current_thread());
 }
@@ -593,12 +607,29 @@ static void cpufreq_apply_locked(uint32_t silverRow, uint32_t goldRow) {
 extern "C" void perseus_sample_cluster_busy(uint32_t *s, uint32_t *g) __attribute__((weak_import));
 static volatile uint32_t gCurS = 0, gCurG = 0;
 
+extern "C" void perseus_adreno_touch_boost(void) __attribute__((weak_import));
+extern "C" void perseus_adreno_dcvs_tick(void) __attribute__((weak_import));
+static volatile uint64_t gGpuFrameFloorUntilMs = 0, gGpuSubWinStartMs = 0;
+static volatile uint32_t gGpuSubWinCount = 0;
+
+extern "C" void perseus_cpu_note_gpu_submit(void) {
+  uint64_t nowMs = pmgr_now_ms();
+  uint64_t ws = __atomic_load_n(&gGpuSubWinStartMs, __ATOMIC_RELAXED);
+  if (ws == 0ULL || nowMs < ws || (nowMs - ws) > 64ULL) {
+    __atomic_store_n(&gGpuSubWinStartMs, nowMs, __ATOMIC_RELAXED);
+    __atomic_store_n(&gGpuSubWinCount, 1u, __ATOMIC_RELAXED);
+  } else if (__atomic_add_fetch(&gGpuSubWinCount, 1u, __ATOMIC_RELAXED) >= 2u) {
+    __atomic_store_n(&gGpuFrameFloorUntilMs, nowMs + 300ULL, __ATOMIC_RELEASE);
+  }
+}
+
 extern "C" void perseus_perf_kick(void) {
   __atomic_store_n(&gLastActiveMs, pmgr_now_ms(), __ATOMIC_RELEASE);
+  if (&perseus_adreno_touch_boost) perseus_adreno_touch_boost();
   if (!__atomic_load_n(&gCpuFreqReady, __ATOMIC_ACQUIRE)) return;
   uint32_t cS = __atomic_load_n(&gCurS, __ATOMIC_ACQUIRE), cG = __atomic_load_n(&gCurG, __ATOMIC_ACQUIRE);
   uint32_t cap = __atomic_load_n(&gGoldCapRow, __ATOMIC_ACQUIRE);
-  uint32_t wS = cS < gSilverWarmRow ? gSilverWarmRow : cS, wG = cG < gGoldWarmRow ? gGoldWarmRow : cG;
+  uint32_t wS = cS < gSilverWarmRow ? gSilverWarmRow : cS, wG = cG < cap ? cap : cG;
   if (wG > cap) wG = cap;
   if (wS == cS && wG == cG) return;
   if (__atomic_exchange_n(&gFreqGate, 1u, __ATOMIC_ACQ_REL) == 0u) {
@@ -609,8 +640,10 @@ extern "C" void perseus_perf_kick(void) {
 }
 
 static uint32_t map_row(uint32_t pct, uint32_t lo, uint32_t hi) {
-  if (hi <= lo || pct >= 75u) return hi;
-  uint32_t r = lo + (pct * (hi - lo) + 37u) / 75u;
+  if (hi <= lo || pct >= 70u) return hi;
+  uint32_t sc = (pct * 3u + 1u) / 2u;
+  if (sc >= 100u) return hi;
+  uint32_t r = lo + (sc * (hi - lo) + 50u) / 100u;
   return r > hi ? hi : r;
 }
 
@@ -622,30 +655,45 @@ static uint32_t step_row(uint32_t cur, uint32_t want) {
 
 static void perseus_governor_thread(void *, wait_result_t) {
   int tMc = 0; bool tOk = false;
-  uint32_t hot = 0, cool = 0, tk = 0;
-  uint64_t bootMs = pmgr_now_ms();
+  uint32_t hot = 0, cool = 0;
+  uint64_t bootMs = pmgr_now_ms(), lastThermMs = bootMs, lastDiagMs = bootMs, lastGpuMs = bootMs;
+  uint64_t gHoldMs = bootMs, sHoldMs = bootMs, gQuietMs = bootMs;
+  uint32_t gQuietRow = (gGoldIdleRow + gGoldUpperRow) / 2u;
   __atomic_store_n(&gCurS, gSilverBoostRow, __ATOMIC_RELEASE);
   __atomic_store_n(&gCurG, __atomic_load_n(&gGoldCapRow, __ATOMIC_ACQUIRE), __ATOMIC_RELEASE);
   for (;;) {
-    IOSleep(50); tk++;
     uint64_t nowMs = pmgr_now_ms();
+    uint64_t la = __atomic_load_n(&gLastActiveMs, __ATOMIC_ACQUIRE);
+    bool active = (nowMs - bootMs < 45000ULL) || (nowMs >= la && (nowMs - la) < 1000ULL) ||
+                  (nowMs < __atomic_load_n(&gGpuFrameFloorUntilMs, __ATOMIC_ACQUIRE));
+    IOSleep(active ? 10 : 20);
+    nowMs = pmgr_now_ms();
+    la = __atomic_load_n(&gLastActiveMs, __ATOMIC_ACQUIRE);
+    uint64_t idleMs = (nowMs >= la) ? (nowMs - la) : 0ULL;
+    bool inBoot = (nowMs - bootMs < 45000ULL);
+    bool frameAct = (nowMs < __atomic_load_n(&gGpuFrameFloorUntilMs, __ATOMIC_ACQUIRE));
     uint32_t cap = __atomic_load_n(&gGoldCapRow, __ATOMIC_ACQUIRE);
-    if ((tk % 20u) == 0u && (tOk = perseus_read_max_cpu_temp(&tMc))) {
-      if (tMc >= 78000) { cool = 0; if (++hot >= 3u) { hot = 0; if (cap > gGoldFloorRow) { cap--; __atomic_store_n(&gGoldCapRow, cap, __ATOMIC_RELEASE); } } }
-      else if (tMc <= 72000) { hot = 0; if (++cool >= 5u) { cool = 0; if (cap < gGoldUpperRow) { cap++; __atomic_store_n(&gGoldCapRow, cap, __ATOMIC_RELEASE); } } }
-      else { hot = 0; cool = 0; }
+    if ((nowMs - lastThermMs) >= 1000ULL) {
+      lastThermMs = nowMs;
+      if ((tOk = perseus_read_max_cpu_temp(&tMc))) {
+        if (tMc >= 88000) { cool = 0; if (++hot >= 3u) { hot = 0; if (cap > gGoldFloorRow) { cap--; __atomic_store_n(&gGoldCapRow, cap, __ATOMIC_RELEASE); } } }
+        else if (tMc <= 80000) { hot = 0; if (++cool >= 4u) { cool = 0; if (cap < gGoldUpperRow) { cap++; __atomic_store_n(&gGoldCapRow, cap, __ATOMIC_RELEASE); } } }
+        else { hot = 0; cool = 0; }
+      }
     }
     uint32_t sB = 0, gB = 0;
     if (&perseus_sample_cluster_busy) perseus_sample_cluster_busy(&sB, &gB);
-    uint64_t lastAct = __atomic_load_n(&gLastActiveMs, __ATOMIC_ACQUIRE);
-    uint64_t idleMs = (nowMs >= lastAct) ? (nowMs - lastAct) : 0ULL;
-    bool inBoot = (nowMs - bootMs < 25000ULL);
     uint32_t wS = inBoot ? gSilverBoostRow : map_row(sB, gSilverIdleRow, gSilverBoostRow);
     uint32_t wG = inBoot ? cap : map_row(gB, gGoldIdleRow, cap);
-    if (!inBoot && idleMs < 300ULL) { if (wS < gSilverWarmRow) wS = gSilverWarmRow; if (wG < gGoldWarmRow) wG = gGoldWarmRow; }
+    if (!inBoot && idleMs < 1000ULL) { if (wS < gSilverWarmRow) wS = gSilverWarmRow; if (wG < cap) wG = cap; }
+    if (!inBoot && frameAct) { uint32_t ff = (gGoldFloorRow > cap) ? cap : gGoldFloorRow; if (wG < ff) wG = ff; }
+    if (gB >= 10u || idleMs < 1000ULL || frameAct) gQuietMs = nowMs + 192ULL;
+    else if (!inBoot && nowMs < gQuietMs) { uint32_t qf = (gQuietRow > cap) ? cap : gQuietRow; if (wG < qf) wG = qf; }
     if (wG > cap) wG = cap;
     uint32_t cS = __atomic_load_n(&gCurS, __ATOMIC_ACQUIRE), cG = __atomic_load_n(&gCurG, __ATOMIC_ACQUIRE);
-    uint32_t nS = step_row(cS, wS), nG = step_row(cG, wG);
+    uint32_t nS = cS, nG = cG;
+    if (wS >= cS) { nS = wS; sHoldMs = nowMs + 64ULL; } else if (nowMs >= sHoldMs) nS = step_row(cS, wS);
+    if (wG >= cG) { nG = wG; gHoldMs = nowMs + 64ULL; } else if (nowMs >= gHoldMs) nG = step_row(cG, wG);
     if (nG > cap) nG = cap;
     if ((nS != cS || nG != cG) && __atomic_exchange_n(&gFreqGate, 1u, __ATOMIC_ACQ_REL) == 0u) {
       cpufreq_apply_locked(nS, nG);
@@ -653,8 +701,12 @@ static void perseus_governor_thread(void *, wait_result_t) {
       __atomic_store_n(&gBoosted, (nG >= gGoldWarmRow), __ATOMIC_RELEASE);
       __atomic_store_n(&gFreqGate, 0u, __ATOMIC_RELEASE);
     }
-    if (!inBoot && idleMs >= 1500ULL && gB < 20u && &perseus_adreno_set_idle_power) perseus_adreno_set_idle_power(true);
-    if ((tk % 5u) == 0u) {
+    if ((nowMs - lastGpuMs) >= 16ULL) {
+      lastGpuMs = nowMs;
+      if (&perseus_adreno_dcvs_tick) perseus_adreno_dcvs_tick();
+    }
+    if ((nowMs - lastDiagMs) >= 250ULL) {
+      lastDiagMs = nowMs;
       uint32_t sR = gFreqBase[0] ? *(volatile uint32_t *)(gFreqBase[0] + 0x920u) : 0u;
       uint32_t gR = gFreqBase[1] ? *(volatile uint32_t *)(gFreqBase[1] + 0x920u) : 0u;
       uint32_t sM = (sR < gFreqRows[0]) ? gFreqMhz[0][sR] : 0u, gM = (gR < gFreqRows[1]) ? gFreqMhz[1][gR] : 0u;
@@ -665,7 +717,6 @@ static void perseus_governor_thread(void *, wait_result_t) {
     }
   }
 }
-
 static void perseus_probe_cpufreq(void) {
     static const vm_offset_t kBases[2] = { 0x17d43000ULL, 0x17d45800ULL };
     uint32_t curMhz[2] = {}, maxMhz[2] = {}, state[2] = {}, en[2] = {};

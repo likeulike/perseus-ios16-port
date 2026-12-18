@@ -22,6 +22,7 @@ extern "C" void perseus_sample_top_procs(char *out, size_t cap);
 extern "C" int32_t perseus_find_proc_by_name(const char *name);
 
 extern "C" {
+vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 int g_perseus_iogpu_kr = -1;
 void *g_perseus_accel_ptr = nullptr;
 volatile bool g_perseus_gop_premod_done = false;
@@ -47,6 +48,8 @@ extern uint32_t g_perseus_ap_wait_cnt, g_perseus_ap_cmp_cnt;
 extern uint64_t g_perseus_ap_wait_ms, g_perseus_ap_cmp_ms;
 extern uint32_t g_perseus_ap_last_m, g_perseus_bb_close_cnt, g_perseus_ho_close_cnt;
 extern volatile uint32_t g_perseus_ufs_rd_cnt, g_perseus_ufs_wr_cnt, g_perseus_ufs_sy_cnt, g_perseus_ufs_max_ms;
+extern "C" uint32_t g_perseus_hfs_attrs_pre, g_perseus_hfs_attrs_post;
+extern "C" volatile int g_perseus_ls_drop_status __attribute__((weak_import));
 extern volatile uint64_t g_perseus_ufs_rd_us, g_perseus_ufs_wr_us, g_perseus_ufs_sy_us;
 extern volatile uint32_t g_perseus_map_cnt, g_perseus_map_max_ms, g_perseus_wf_cnt, g_perseus_wf_max_ms, g_perseus_bench_us;
 extern volatile uint64_t g_perseus_map_us, g_perseus_wf_us;
@@ -137,8 +140,9 @@ static uint64_t gFpsLastMs = 0, gFpsLastCmp = 0;
 static uint32_t gMeasuredFps = 0;
 
 static constexpr uint64_t kFb0Phys        = 0x9D400000ULL;
-static constexpr uint64_t kFbStrideBytes  = 0x00A00000ULL; // 10 MiB per buffer (1080x2340x4 = 0x9A4000)
-static constexpr uint64_t kFbDblBytes     = 0x01400000ULL; // 20 MiB <= 36 MiB Display Reserved (0x9D400000..0x9F800000)
+static constexpr uint64_t kFbMapMaxBytes = 0x01800000ULL;
+static volatile uint64_t gFbStrideBytes = 0x00A00000ULL, gFbDblBytes = 0x01400000ULL;
+static volatile bool gQseed3Active = false;
 static constexpr uint32_t kDpuFlushMask   = 1u; // VIG0 only (mainline)
 
 static volatile uint32_t *gMdpBase = nullptr;
@@ -179,19 +183,49 @@ static bool dpuEnsureMapped() {
     return true;
 }
 
-extern "C" uint64_t perseus_dpu_dblbuf_size(uint64_t basePhys, uint64_t singleBytes) {
-    unsigned dblEn = 1u;
-    PE_parse_boot_argn("dpu-dblbuf", &dblEn, sizeof(dblEn));
-    if (dblEn == 0u || basePhys != kFb0Phys || singleBytes > kFbStrideBytes) return 0;
-    if (gDpuDblBufReady) return kFbDblBytes;
-    if (!dpuEnsureMapped()) return 0;
-    uint32_t pAddr = dpuRd(0x5014u), c0Top = dpuRd(0x2014u), ppAr = dpuRd(0x71030u);
-    if ((pAddr != (uint32_t)kFb0Phys && pAddr != (uint32_t)(kFb0Phys + kFbStrideBytes)) ||
-        c0Top != 0x20020u || (ppAr & 0x80000000u) == 0u) return 0;
-    gDpuDblBufReady = true;
-    return kFbDblBytes;
+static bool qseed3Wanted(void) {
+    unsigned q3 = 1u, lw = 0, lh = 0;
+    PE_parse_boot_argn("dpu-qseed3", &q3, sizeof(q3));
+    PE_parse_boot_argn("offline-legacy-logical-w", &lw, sizeof(lw));
+    PE_parse_boot_argn("offline-legacy-logical-h", &lh, sizeof(lh));
+    return q3 != 0u && lw == 1125u && lh == 2436u;
 }
-
+extern "C" uint64_t perseus_dpu_dblbuf_size(uint64_t basePhys, uint64_t singleBytes) {
+    unsigned dblEn = 1u; PE_parse_boot_argn("dpu-dblbuf", &dblEn, sizeof(dblEn));
+    if (dblEn == 0u || basePhys != kFb0Phys || singleBytes > 0x00C00000ULL) return 0;
+    if (!gDpuDblBufReady) {
+        if (!dpuEnsureMapped()) return 0;
+        uint32_t pA = dpuRd(0x5014u), cT = dpuRd(0x2014u), pAr = dpuRd(0x71030u);
+        if ((pA != (uint32_t)kFb0Phys && pA != (uint32_t)(kFb0Phys + 0xA00000ULL) &&
+             pA != (uint32_t)(kFb0Phys + 0xC00000ULL)) || cT != 0x20020u || (pAr & 0x80000000u) == 0u) return 0;
+        if (qseed3Wanted() && dpuRd(0x5a00u) == 0x1003u) { gFbStrideBytes = 0xC00000ULL; gFbDblBytes = 0x1800000ULL; }
+        gDpuDblBufReady = true;
+    }
+    return gFbDblBytes;
+}
+extern "C" bool perseus_dpu_qseed3_mode(uint64_t basePhys, uint64_t *w, uint64_t *h, uint64_t *st, uint64_t *by) {
+    if (!perseus_dpu_dblbuf_size(basePhys, 0xAB4800ULL)) return false;
+    if (!qseed3Wanted() || !gMdpBase || dpuRd(0x5a00u) != 0x1003u) return false;
+    if (!gQseed3Active) {
+        constexpr uint32_t kS = (2436u << 16) | 1125u, kD = (2340u << 16) | 1080u;
+        dpuWr(0x5000u, kS); dpuWr(0x5008u, 0u); dpuWr(0x500cu, kD); dpuWr(0x5010u, 0u); dpuWr(0x5024u, 4608u);
+        dpuWr(0x5100u, 0u); dpuWr(0x5104u, 0u); dpuWr(0x5108u, kS);
+        dpuWr(0x5110u, 0u); dpuWr(0x5114u, 0u); dpuWr(0x5118u, kS);
+        dpuWr(0x5120u, 0u); dpuWr(0x5124u, 0u); dpuWr(0x5128u, kS);
+        dpuWr(0x5a10u, 0x00215555u); dpuWr(0x5a14u, 0x00215015u);
+        dpuWr(0x5a18u, 0x00215555u); dpuWr(0x5a1cu, 0x00215015u);
+        dpuWr(0x5a20u, 0x03040304u); dpuWr(0x5a40u, kS); dpuWr(0x5a44u, kS); dpuWr(0x5a48u, kD);
+        dpuWr(0x5a90u, 0u); dpuWr(0x5a94u, 0u); dpuWr(0x5a98u, 0u); dpuWr(0x5a9cu, 0u);
+        dpuWr(0x5a04u, 0xa0034401u); dpuWr(0x5014u, (uint32_t)kFb0Phys); dpuWr(0x2018u, kDpuFlushMask);
+        gFbStrideBytes = 0xC00000ULL; gFbDblBytes = 0x1800000ULL; gQseed3Active = true;
+        if (gOverlayMap && gOverlayMap->getVirtualAddress()) {
+            gOverlayW = 1125u; gOverlayH = 2436u; gOverlayStrideW = 1152u;
+            gOverlayFb1 = reinterpret_cast<volatile uint32_t *>((uintptr_t)gOverlayMap->getVirtualAddress() + gFbStrideBytes);
+        }
+    }
+    if (w) *w = 1125ULL; if (h) *h = 2436ULL; if (st) *st = 4608ULL; if (by) *by = gFbDblBytes;
+    return true;
+}
 extern "C" void perseus_perf_kick(void) __attribute__((weak_import));
 static volatile uint32_t gDpuFlipPending = 0;
 
@@ -200,7 +234,11 @@ extern "C" void perseus_dpu_wait_latch(void) {
     if (__atomic_exchange_n(&gDpuFlipPending, 0u, __ATOMIC_ACQ_REL) == 0u) return;
     uint64_t t0 = mach_absolute_time();
     bool latched = false;
-    for (uint32_t i = 0; i < 25u; ++i) {
+    for (uint32_t i = 0; i < 5u; ++i) {
+        if ((dpuRd(0x2018u) & kDpuFlushMask) == 0u) { latched = true; break; }
+        delay(100);
+    }
+    for (uint32_t i = 0; !latched && i < 25u; ++i) {
         if ((dpuRd(0x2018u) & kDpuFlushMask) == 0u) { latched = true; break; }
         IOSleep(1);
     }
@@ -221,7 +259,7 @@ extern "C" void perseus_dpu_flip(uint32_t fbIdx) {
     if (!gDpuDblBufReady || !gMdpBase || fbIdx > 1u) return;
     perseus_dpu_wait_latch();
     if (!gDpuDblBufReady) return;
-    uint32_t targetPhys = (uint32_t)(kFb0Phys + (uint64_t)fbIdx * kFbStrideBytes);
+    uint32_t targetPhys = (uint32_t)(kFb0Phys + (uint64_t)fbIdx * gFbStrideBytes);
     dpuWr(0x5014u, targetPhys);
     dpuWr(0x2018u, kDpuFlushMask);
     __atomic_store_n(&gDpuFlipPending, 1u, __ATOMIC_RELEASE);
@@ -239,9 +277,9 @@ static void hudProbeDpuOnce() {
     uint32_t ppTe  = dpuRd(0x71000u); // PP0_TEAR_CHECK_EN
     uint32_t ppAr  = dpuRd(0x71030u); // PP0_AUTOREFRESH_CONFIG
     snprintf(gDpuDiag, sizeof(gDpuDiag),
-             "V=%X A=%X %ux%u C=%X F=%X TE=%u AR=%X FLP=%u/%u L=%uU",
+             "V=%X A=%X %ux%u Q3=%u C=%X F=%X TE=%u FLP=%u/%u L=%uU",
              ver >> 16, pAddr, pSrc & 0xffffu, pSrc >> 16,
-             c0Top, c0Flu, ppTe, ppAr,
+             (unsigned)gQseed3Active, c0Top, c0Flu, ppTe,
              gDpuFlipCnt, gDpuLatchTo, gDpuLastLatchUs);
 }
 
@@ -258,21 +296,77 @@ static bool hudEnsureFb(void) {
     PE_Video v = {};
     if (PE_current_console(&v) || !v.v_baseAddr || !v.v_width || !v.v_height) return false;
     uint64_t singleBytes = v.v_rowBytes * v.v_height;
-    bool mapDbl = (v.v_baseAddr == kFb0Phys && singleBytes <= kFbStrideBytes);
-    uint64_t mapBytes = mapDbl ? kFbDblBytes : singleBytes;
+    bool mapDbl = (v.v_baseAddr == kFb0Phys && singleBytes <= 0x00C00000ULL);
+    uint64_t mapBytes = mapDbl ? kFbMapMaxBytes : singleBytes;
     IODeviceMemory *m = IODeviceMemory::withRange(v.v_baseAddr, mapBytes);
     IOMemoryMap *mp = m ? m->map(kIOMapAnywhere | kIOMapWriteCombineCache) : nullptr;
     if (m) m->release();
     if (!mp || !mp->getVirtualAddress()) { OSSafeReleaseNULL(mp); return false; }
     gOverlayMap = mp;
-    gOverlayW = (uint32_t)v.v_width;
-    gOverlayH = (uint32_t)v.v_height;
-    gOverlayStrideW = (uint32_t)(v.v_rowBytes / 4);
+    gOverlayW = gQseed3Active ? 1125u : (uint32_t)v.v_width;
+    gOverlayH = gQseed3Active ? 2436u : (uint32_t)v.v_height;
+    gOverlayStrideW = gQseed3Active ? 1152u : (uint32_t)(v.v_rowBytes / 4);
     uintptr_t baseVa = (uintptr_t)mp->getVirtualAddress();
-    gOverlayFb1 = mapDbl ? reinterpret_cast<volatile uint32_t *>(baseVa + kFbStrideBytes) : nullptr;
+    gOverlayFb1 = mapDbl ? reinterpret_cast<volatile uint32_t *>(baseVa + gFbStrideBytes) : nullptr;
     __asm__ volatile("dmb ishst" ::: "memory");
     gOverlayFb = reinterpret_cast<volatile uint32_t *>(baseVa);
     return true;
+}
+
+static uint32_t *gFadeSnap = nullptr;
+static size_t gFadeSnapBytes = 0;
+
+extern "C" void perseus_dpu_fade_out(void) {
+    if (!gDpuDblBufReady || !gMdpBase || !hudEnsureFb() || !gOverlayFb || !gOverlayFb1) return;
+    uint32_t w = gOverlayW, h = gOverlayH, sw = gOverlayStrideW;
+    if (!w || !h || sw < w) return;
+    size_t rowBytes = (size_t)w * 4u;
+    size_t totalBytes = rowBytes * (size_t)h;
+    if (totalBytes > gFbStrideBytes) return;
+    if (!gFadeSnap || gFadeSnapBytes < totalBytes) {
+        uint32_t *buf = reinterpret_cast<uint32_t *>(IOMalloc(totalBytes));
+        if (!buf) return;
+        gFadeSnap = buf;
+        gFadeSnapBytes = totalBytes;
+    }
+    perseus_dpu_wait_latch();
+    uint32_t curIdx = gActiveFbIdx & 1u;
+    const volatile uint32_t *srcFb = (curIdx == 1u) ? gOverlayFb1 : gOverlayFb;
+    for (uint32_t y = 0; y < h; ++y) {
+        memcpy(gFadeSnap + (size_t)y * w, const_cast<const uint32_t *>(srcFb + (size_t)y * sw), rowBytes);
+    }
+    static constexpr uint32_t kCurve[7] = { 200u, 150u, 105u, 68u, 38u, 18u, 6u };
+    for (uint32_t step = 0; step < 7u; ++step) {
+        uint32_t mul = kCurve[step];
+        uint32_t dstIdx = 1u - (gActiveFbIdx & 1u);
+        volatile uint32_t *dstFb = (dstIdx == 1u) ? gOverlayFb1 : gOverlayFb;
+        const uint32_t *snap = gFadeSnap;
+        for (uint32_t y = 0; y < h; ++y) {
+            volatile uint32_t *drow = dstFb + (size_t)y * sw;
+            const uint32_t *srow = snap + (size_t)y * w;
+            for (uint32_t x = 0; x < w; ++x) {
+                uint32_t px = srow[x];
+                uint32_t rb = ((px & 0x00ff00ffu) * mul) >> 8;
+                uint32_t g  = (((px >> 8) & 0x000000ffu) * mul) & 0x0000ff00u;
+                drow[x] = 0xff000000u | (rb & 0x00ff00ffu) | g;
+            }
+        }
+        __asm__ volatile("dmb ishst" ::: "memory");
+        perseus_dpu_flip(dstIdx);
+        IOSleep(14);
+    }
+    perseus_dpu_wait_latch();
+}
+
+extern "C" void perseus_dpu_blank_now(void) {
+    if (!hudEnsureFb() || !gOverlayFb) return;
+    uint32_t w = gOverlayW, h = gOverlayH, sw = gOverlayStrideW;
+    for (uint32_t y = 0; y < h; ++y) {
+        volatile uint32_t *row = gOverlayFb + (size_t)y * sw;
+        for (uint32_t x = 0; x < w; ++x) row[x] = 0xff000000u;
+    }
+    __asm__ volatile("dsb sy" ::: "memory");
+    if (gDpuDblBufReady && gMdpBase) perseus_dpu_flip(0u);
 }
 
 static void hudBlitTarget(volatile uint32_t *fb) {
@@ -394,8 +488,10 @@ extern "C" void perseus_diag_draw_overlay(const char *reason) {
         uint32_t ra = rc ? (uint32_t)(g_perseus_ufs_rd_us / rc) : 0u;
         uint32_t wa = wc ? (uint32_t)(g_perseus_ufs_wr_us / wc) : 0u;
         uint32_t sa = sc ? (uint32_t)(g_perseus_ufs_sy_us / sc) : 0u;
-        snprintf(gHudLines[20], 96, "UFS: R=%u(%uus) W=%u(%uus) S=%u(%uus) MX=%ums",
-                 rc, ra, wc, wa, sc, sa, g_perseus_ufs_max_ms);
+        int lsSt = (&g_perseus_ls_drop_status) ? g_perseus_ls_drop_status : -9;
+        snprintf(gHudLines[20], 96, "UFS: R=%u(%u) W=%u(%u) S=%u(%u) MX=%u H=%x LS=%d",
+                 rc, ra, wc, wa, sc, sa, g_perseus_ufs_max_ms,
+                 g_perseus_hfs_attrs_pre, lsSt);
     }
     {
         uint32_t mc = g_perseus_map_cnt, fc = g_perseus_wf_cnt, sc2 = g_perseus_scan_cnt;
@@ -410,7 +506,28 @@ extern "C" void perseus_diag_draw_overlay(const char *reason) {
         perseus_sample_top_procs(topBuf, sizeof(topBuf));
         snprintf(gHudLines[22], 96, "TOP: %.84s", topBuf);
     }
-    snprintf(gHudLines[23], 96, "DPU: %.84s", gDpuDiag);
+    static bool sSmmuProbed = false;
+    static char sSmmuTag[48] = "";
+    if (!sSmmuProbed) {
+        sSmmuProbed = true;
+        vm_offset_t sb = ml_io_map(0x15000000ULL, 0x2000u);
+        if (sb) {
+            uint32_t idr1 = *(volatile uint32_t *)(sb + 0x24u);
+            uint32_t pgShift = (idr1 & 0x80000000u) ? 16u : 12u;
+            uint32_t numPg = 1u << (((idr1 >> 28) & 7u) + 1u);
+            uint32_t cb0Users = 0;
+            for (uint32_t i = 0; i < 128u; i++) {
+                uint32_t smr = *(volatile uint32_t *)(sb + 0x800u + 4u * i);
+                if (smr & 0x80000000u) {
+                    uint32_t s2cr = *(volatile uint32_t *)(sb + 0xc00u + 4u * i);
+                    if (((s2cr >> 16) & 3u) == 0u && (s2cr & 0xffu) == 0u) cb0Users++;
+                }
+            }
+            uint32_t idr0 = *(volatile uint32_t *)(sb + 0x20u);
+            snprintf(sSmmuTag, sizeof(sSmmuTag), " SM=%X/%X/%u", idr0, idr1, cb0Users);
+        }
+    }
+    snprintf(gHudLines[23], 96, "DPU: %.52s%s", gDpuDiag, sSmmuTag);
     hudBlitCached();
 }
 

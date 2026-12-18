@@ -1979,23 +1979,82 @@ void perseus_adreno_vm_unmap(uint64_t iova, uint64_t bytes) {
     IOLockUnlock(gGpuLock);
 }
 
+extern "C" void perseus_adreno_vm_unmap_batch(const uint64_t *iovas, const uint64_t *bytes, uint32_t count) {
+    if (!gGpuLive || !iovas || !bytes || !count) return;
+    IOLockLock(gGpuLock);
+    bool any = false;
+    for (uint32_t n = 0; n < count; n++) {
+        uint64_t iova = iovas[n], sz = bytes[n];
+        if (!sz || (iova & 0xfffULL) || (sz & 0xfffULL)) continue;
+        if (iova < kVaClientBase || (iova - kVaClientBase) + sz > kVaClientSize) continue;
+        uint64_t curVa = iova, rem = sz;
+        while (rem > 0) {
+            bool cached = false;
+            volatile uint64_t *l3 = getL3TableLocked(curVa, false, &cached);
+            uint32_t i0 = (uint32_t)((curVa >> 12) & 0x1ffu), av = 512u - i0;
+            uint64_t pg = rem >> 12;
+            uint32_t sp = pg < av ? (uint32_t)pg : av;
+            if (l3) {
+                for (uint32_t i = 0; i < sp; i++) l3[i0 + i] = 0ULL;
+                if (cached) dcacheClean((const void *)&l3[i0], (size_t)sp * sizeof(uint64_t));
+                any = true;
+            }
+            uint64_t st = (uint64_t)sp << 12;
+            curVa += st; rem -= st;
+        }
+    }
+    if (any) tlbInvalidateClient();
+    IOLockUnlock(gGpuLock);
+}
+
+extern "C" void perseus_cpu_note_gpu_submit(void) __attribute__((weak_import));
+static const uint32_t kGpuOppMhz[8] = { 0u, 257u, 342u, 414u, 520u, 596u, 675u, 710u };
 static uint32_t gGpuFreqIdx = 7u;
+static volatile uint64_t gLastSubmitAbs = 0, gTouchBoostUntilAbs = 0, gDispWaitAbs = 0, gWakeKickUntilAbs = 0;
+static uint64_t gBootEndAbs = 0, gLastDcvsAbs = 0;
+static uint32_t gBusyWin[3] = { 0u, 0u, 0u }, gBusyWinIdx = 0u, gDownHoldTicks = 0u;
+static volatile uint32_t gSubmitsInTick = 0u;
+
+extern "C" void perseus_adreno_touch_boost(void) {
+    uint64_t nowAbs = mach_absolute_time(), b = 0;
+    nanoseconds_to_absolutetime(1000000000ULL, &b);
+    __atomic_store_n(&gTouchBoostUntilAbs, nowAbs + b, __ATOMIC_RELEASE);
+}
+
+extern "C" void perseus_gpu_note_display_wait(void) {
+    __atomic_store_n(&gDispWaitAbs, mach_absolute_time(), __ATOMIC_RELEASE);
+}
 
 IOReturn perseus_adreno_submit(const uint64_t *ibIova, const uint32_t *ibDwords, uint32_t count, uint64_t *fenceOut) {
     if (!gGpuLive) return kIOReturnNotReady;
     if (!ibIova || !ibDwords || count == 0 || !fenceOut) return kIOReturnBadArgument;
-    if (&perseus_perf_kick) perseus_perf_kick();
-
     constexpr uint32_t kRingDwords = kCpRingBytes / 4u;
     const uint32_t wanted = 12u + 4u * count;
     if (wanted >= kRingDwords) return kIOReturnBadArgument;
-
-    IOLockLock(gGpuLock);
-    if (gGpuFreqIdx != 7u) {
-        if (gmuSetFreq(7u, false)) {
-            gGpuFreqIdx = 7u;
-            g_perseus_gpu_mhz = 710u;
+    uint64_t nowAbs = mach_absolute_time();
+    uint64_t prevSub = __atomic_exchange_n(&gLastSubmitAbs, nowAbs, __ATOMIC_ACQ_REL);
+    __atomic_add_fetch(&gSubmitsInTick, 1u, __ATOMIC_RELAXED);
+    if (&perseus_cpu_note_gpu_submit) perseus_cpu_note_gpu_submit();
+    if (gBootEndAbs == 0) { uint64_t b = 0; nanoseconds_to_absolutetime(45000000000ULL, &b); gBootEndAbs = nowAbs + b; }
+    // Mainline 50ms wake-from-idle kick if returning from >200ms idle
+    if (prevSub && nowAbs > prevSub) {
+        uint64_t gapNs = 0; absolutetime_to_nanoseconds(nowAbs - prevSub, &gapNs);
+        if (gapNs >= 200000000ULL) {
+            uint64_t wk = 0; nanoseconds_to_absolutetime(50000000ULL, &wk);
+            __atomic_store_n(&gWakeKickUntilAbs, nowAbs + wk, __ATOMIC_RELEASE);
         }
+    }
+    bool boostTop = (nowAbs < gBootEndAbs) || (nowAbs < __atomic_load_n(&gTouchBoostUntilAbs, __ATOMIC_ACQUIRE));
+    uint64_t dw = __atomic_load_n(&gDispWaitAbs, __ATOMIC_ACQUIRE);
+    if (!boostTop && dw && nowAbs >= dw) {
+        uint64_t dwNs = 0; absolutetime_to_nanoseconds(nowAbs - dw, &dwNs);
+        if (dwNs <= 250000000ULL) boostTop = true;
+    }
+    IOLockLock(gGpuLock);
+    if (boostTop && gGpuFreqIdx < 7u) {
+        if (gmuSetFreq(7u, false)) { gGpuFreqIdx = 7u; g_perseus_gpu_mhz = kGpuOppMhz[7u]; gDownHoldTicks = 0u; }
+    } else if (nowAbs < __atomic_load_n(&gWakeKickUntilAbs, __ATOMIC_ACQUIRE) && gGpuFreqIdx < 6u) {
+        if (gmuSetFreq(6u, false)) { gGpuFreqIdx = 6u; g_perseus_gpu_mhz = kGpuOppMhz[6u]; gDownHoldTicks = 0u; }
     }
     uint32_t room = (cpRd(A6XX_CP_RB_RPTR) + kRingDwords - gCpWptr - 1u) % kRingDwords;
     for (int i = 0; i < 50 && room < wanted; i++) {
@@ -2060,11 +2119,14 @@ IOReturn perseus_adreno_wait_fence(uint64_t fence, uint64_t timeoutNs) {
         if (mach_absolute_time() >= deadline) return kIOReturnTimeout;
         delay(10);
     }
+    uint64_t waitStartAbs = mach_absolute_time();
+    uint64_t slowThreshAbs = 0; nanoseconds_to_absolutetime(12000000ULL, &slowThreshAbs);
     if (gIrqAttached && gFenceWakeLock) {
         uint64_t safetyTick = 0;
         nanoseconds_to_absolutetime(5000000ULL, &safetyTick); // 5ms safety cap
         while (mach_absolute_time() < deadline) {
             if (perseus_adreno_fence_done(fence)) { publishStatusPage(); return kIOReturnSuccess; }
+            if (mach_absolute_time() - waitStartAbs >= slowThreshAbs) perseus_gpu_note_display_wait();
             IOLockLock(gFenceWakeLock);
             if (perseus_adreno_fence_done(fence)) {
                 IOLockUnlock(gFenceWakeLock);
@@ -2106,16 +2168,55 @@ uint64_t perseus_adreno_timestamp(void) {
 }
 
 
-extern "C" void perseus_adreno_set_idle_power(bool idle) {
-    if (!gGpuLive || !gGpuLock || !idle) return;
-    if (__atomic_load_n(&gGpuFreqIdx, __ATOMIC_RELAXED) == 1u) return;
-    if (!perseus_adreno_fence_done(gCpSeq)) return;
+extern "C" void perseus_adreno_set_idle_power(bool) {}
+
+// Mainline GpuPowerProbe (~16ms cadence): 3-window busy ratio + 250ms display-wait + 400ms idle hysteresis
+extern "C" void perseus_adreno_dcvs_tick(void) {
+    if (!gGpuLive || !gGpuLock) return;
+    uint64_t nowAbs = mach_absolute_time();
+    if (gBootEndAbs == 0) { uint64_t b = 0; nanoseconds_to_absolutetime(45000000000ULL, &b); gBootEndAbs = nowAbs + b; }
+    bool fenceDone = perseus_adreno_fence_done(gCpSeq);
+    uint32_t subs = __atomic_exchange_n(&gSubmitsInTick, 0u, __ATOMIC_ACQ_REL);
+    // Estimate busy % in this ~16ms tick: active fence in flight = 100%, submits without still-busy = min(60, subs*15)
+    uint32_t samplePct = !fenceDone ? 100u : (subs ? ((subs * 15u > 60u) ? 60u : subs * 15u) : 0u);
+    gBusyWin[gBusyWinIdx] = samplePct;
+    gBusyWinIdx = (gBusyWinIdx + 1u) % 3u;
+    uint32_t avgBusy = (gBusyWin[0] + gBusyWin[1] + gBusyWin[2]) / 3u;
+
+    uint64_t lastSub = __atomic_load_n(&gLastSubmitAbs, __ATOMIC_ACQUIRE);
+    uint64_t idleNs = (lastSub && nowAbs > lastSub) ? 0ULL : 0ULL;
+    if (lastSub && nowAbs > lastSub) absolutetime_to_nanoseconds(nowAbs - lastSub, &idleNs);
+
+    bool inBoot = (nowAbs < gBootEndAbs);
+    bool inTouch = (nowAbs < __atomic_load_n(&gTouchBoostUntilAbs, __ATOMIC_ACQUIRE));
+    bool inWake = (nowAbs < __atomic_load_n(&gWakeKickUntilAbs, __ATOMIC_ACQUIRE));
+    uint64_t dw = __atomic_load_n(&gDispWaitAbs, __ATOMIC_ACQUIRE);
+    bool dispBound = false;
+    if (dw && nowAbs >= dw && (!fenceDone || subs > 0u)) {
+        uint64_t dwNs = 0; absolutetime_to_nanoseconds(nowAbs - dw, &dwNs);
+        if (dwNs <= 250000000ULL) dispBound = true;
+    }
+
+    uint32_t cur = __atomic_load_n(&gGpuFreqIdx, __ATOMIC_RELAXED);
+    uint32_t want = cur;
+    if (inBoot || inTouch || dispBound || avgBusy >= 45u) {
+        want = 7u; gDownHoldTicks = 0u;
+    } else if (avgBusy >= 25u) {
+        want = (cur + 2u <= 7u) ? (cur + 2u) : 7u; gDownHoldTicks = 0u;
+    } else if (inWake && cur < 6u) {
+        want = 6u; gDownHoldTicks = 0u;
+    } else if (avgBusy >= 12u) {
+        want = cur; gDownHoldTicks = 0u;
+    } else if (fenceDone && idleNs >= 400000000ULL) {
+        want = 1u; gDownHoldTicks = 0u;
+    } else if (cur > 1u) {
+        if (++gDownHoldTicks >= 8u) { want = cur - 1u; gDownHoldTicks = 0u; }
+    }
+
+    if (want == cur) return;
     IOLockLock(gGpuLock);
-    if (gGpuLive && gGpuFreqIdx != 1u && perseus_adreno_fence_done(gCpSeq)) {
-        if (gmuSetFreq(1u, false)) {
-            gGpuFreqIdx = 1u;
-            g_perseus_gpu_mhz = 257u;
-        }
+    if (gGpuLive && gGpuFreqIdx != want) {
+        if (gmuSetFreq(want, false)) { gGpuFreqIdx = want; g_perseus_gpu_mhz = kGpuOppMhz[want]; }
     }
     IOLockUnlock(gGpuLock);
 }

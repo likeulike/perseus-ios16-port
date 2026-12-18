@@ -1,11 +1,12 @@
 --- a/bsd/kern/kern_exec.c
 +++ b/bsd/kern/kern_exec.c
-@@ -6870,6 +6870,332 @@
+@@ -6870,6 +6870,770 @@
   * 3		2		NA		/usr/appleinternal/sbin/launchd.development
   * 4		3		1		/sbin/launchd
   */
 +extern int perseus_find_iomedia_bsd_name(const char *prop_key, const char *prop_val, char *out_path, size_t out_len);
 +extern uint64_t dyld_flags;
++extern volatile int native_bindfs_boot_mount;
 +
 +static void
 +perseus_mkdir_chown(proc_t p, user_addr_t scratch, const char *path, int mode, int uid, int gid)
@@ -13,12 +14,13 @@
 +	int32_t retval = 0;
 +	struct mkdir_args ma = { .path = scratch + 0x100, .mode = mode };
 +	if (copyout(path, ma.path, strlen(path) + 1) == 0) {
-+		(void)mkdir(p, &ma, &retval);
-+		struct chmod_args cma = { .path = scratch + 0x100, .mode = mode };
-+		(void)chmod(p, &cma, &retval);
-+		if (uid >= 0 || gid >= 0) {
-+			struct chown_args ca = { .path = scratch + 0x100, .uid = uid, .gid = gid };
-+			(void)chown(p, &ca, &retval);
++		if (mkdir(p, &ma, &retval) == 0) {
++			struct chmod_args cma = { .path = scratch + 0x100, .mode = mode };
++			(void)chmod(p, &cma, &retval);
++			if (uid >= 0 || gid >= 0) {
++				struct chown_args ca = { .path = scratch + 0x100, .uid = uid, .gid = gid };
++				(void)chown(p, &ca, &retval);
++			}
 +		}
 +	}
 +}
@@ -28,7 +30,7 @@
 +{
 +	vnode_t vp = NULLVP;
 +	vfs_context_t ctx = vfs_context_current();
-+	if (vnode_open(file_path, O_CREAT | O_RDWR | O_TRUNC, file_mode, 0, &vp, ctx) == 0 && vp != NULLVP) {
++	if (vnode_open(file_path, O_CREAT | O_EXCL | O_RDWR, file_mode, 0, &vp, ctx) == 0 && vp != NULLVP) {
 +		if (content && content[0] != '\0') {
 +			(void)vn_rdwr(UIO_WRITE, vp, __DECONST(caddr_t, content), (int)strlen(content), 0, UIO_SYSSPACE, IO_NODELOCKED, vfs_context_ucred(ctx), NULL, p);
 +		}
@@ -36,6 +38,412 @@
 +	}
 +}
 +
++#include <sys/dirent.h>
++volatile int g_perseus_ls_drop_status = -1;
++static int perseus_ls_names(const char *path, const char *pfx, char (*out)[64], unsigned mx, unsigned *cnt) {
++	vfs_context_t ctx = vfs_context_current(); vnode_t vp = NULLVP; *cnt = 0;
++	int err = vnode_lookup(path, 0, &vp, ctx); if (err) return err;
++	char *buf = kalloc_data(4096, Z_WAITOK);
++	uio_t uio = buf ? uio_create(1, 0, UIO_SYSSPACE, UIO_READ) : NULL;
++	if (!uio) err = ENOMEM;
++	int eof = 0; size_t pl = strlen(pfx);
++	while (uio && !eof && *cnt < mx) {
++		uio_reset(uio, uio_offset(uio), UIO_SYSSPACE, UIO_READ);
++		uio_addiov(uio, CAST_USER_ADDR_T(buf), 4096);
++		int ent = 0; err = VNOP_READDIR(vp, uio, 0, &eof, &ent, ctx);
++		if (err) break;
++		size_t used = 4096 - (size_t)uio_resid(uio); if (!used) break;
++		for (size_t at = 0; at + sizeof(struct dirent) - sizeof(((struct dirent *)0)->d_name) <= used && *cnt < mx;) {
++			const struct dirent *e = (const struct dirent *)(buf + at);
++			if (!e->d_reclen) break;
++			int dot = e->d_name[0]=='.' && (e->d_namlen==1 || (e->d_namlen==2 && e->d_name[1]=='.'));
++			if (!dot && e->d_namlen < 64 && !strncmp(e->d_name, pfx, pl)) {
++				memcpy(out[*cnt], e->d_name, e->d_namlen); out[(*cnt)++][e->d_namlen] = 0;
++			}
++			at += e->d_reclen;
++		}
++	}
++	if (uio) uio_free(uio); if (buf) kfree_data(buf, 4096); vnode_put(vp); return err;
++}
++static void perseus_ls_drop(proc_t p, user_addr_t scratch) {
++	static const char mk[] = "/private/var/db/.perseus-ls-uuid-v3";
++	vfs_context_t mctx = vfs_context_current(); vnode_t mvp = NULLVP;
++	if (!vnode_lookup(mk, VNODE_LOOKUP_NOFOLLOW, &mvp, mctx)) {
++		vnode_put(mvp); g_perseus_ls_drop_status = 999; return;
++	}
++	static const char *const par[] = {
++		"/private/var/mobile/Containers/Data/InternalDaemon",
++		"/private/var/containers/Data/InternalDaemon",
++		"/private/var/containers/Data/System"
++	};
++	static const char *const dir[] = { "/private/var/mobile/Library/Caches", "/private/var/db/lsd" };
++	static const char pfx[] = "com.apple.LaunchServices-";
++	char (*cs)[64] = kalloc_data(128*64, Z_WAITOK), (*fs)[64] = kalloc_data(16*64, Z_WAITOK), *pt = kalloc_data(256, Z_WAITOK);
++	int rm = 0, lk = 0;
++	if (!cs || !fs || !pt) { g_perseus_ls_drop_status = -ENOMEM; goto out; }
++	for (size_t k = 0; k < 3; ++k) {
++		unsigned c = 0; if (perseus_ls_names(par[k], "", cs, 128, &c)) continue;
++		for (unsigned i = 0; i < c; ++i) {
++			snprintf(pt, 256, "%s/%s/Library/Caches", par[k], cs[i]);
++			unsigned n = 0; if (perseus_ls_names(pt, pfx, fs, 16, &n)) continue;
++			lk++;
++			for (unsigned j = 0; j < n; ++j) {
++				snprintf(pt, 256, "%s/%s/Library/Caches/%s", par[k], cs[i], fs[j]);
++				struct unlink_args rq = { .path = scratch + 0x100 }; int32_t rv = 0;
++				if (!copyout(pt, rq.path, strlen(pt)+1) && !unlink(p, &rq, &rv)) rm++;
++			}
++		}
++	}
++	for (size_t k = 0; k < 2; ++k) {
++		unsigned n = 0; if (perseus_ls_names(dir[k], pfx, fs, 16, &n)) continue;
++		lk++;
++		for (unsigned j = 0; j < n; ++j) {
++			snprintf(pt, 256, "%s/%s", dir[k], fs[j]);
++			struct unlink_args rq = { .path = scratch + 0x100 }; int32_t rv = 0;
++			if (!copyout(pt, rq.path, strlen(pt)+1) && !unlink(p, &rq, &rv)) rm++;
++		}
++	}
++	g_perseus_ls_drop_status = rm * 1000 + lk;
++	if (!vnode_open(mk, O_CREAT | O_TRUNC | FWRITE | O_NOFOLLOW, 0644, 0, &mvp, mctx) && mvp != NULLVP) {
++		(void)VNOP_FSYNC(mvp, MNT_WAIT, mctx);
++		(void)vnode_close(mvp, FWRITE, mctx);
++	}
++	printf("perseus: dropped LS caches rm=%d lk=%d\n", rm, lk);
++out:
++	if (cs) kfree_data(cs, 128*64); if (fs) kfree_data(fs, 16*64); if (pt) kfree_data(pt, 256);
++}
++/* The deletable system apps (Weather, Notes, Calendar, ...) ship in the OS volume's /private/var/staged_system_apps. A restore copies
++ * them into the Data volume, where SystemAppMigrator installs them during the first-boot data migration; until then only the
++ * placeholders in /System/Library/AppPlaceholders exist and the widgets of those apps stay blank. The owner Data mount hides the OS
++ * directory, so with boot-arg staged-apps=1 it is copied once, through the vnode the Data mount covers, into Data's
++ * /private/var/staged_system_apps before launchd starts. /private/var/db/.sheng-staged-apps marks a complete copy. Directories and
++ * regular files only (the 21H461 set has nothing else), owned by mobile (uid and gid 501): installcoordinationd and the migration plugin,
++ * which move and remove them, run as mobile.
++ * Counters for the boot log: stage (1 copying, 2 copied, 3 copied before, -1 no
++ * source, -2 out of memory), directories, files, MiB, failures and the last error. */
++#include <sys/dirent.h>
++volatile int native_staged_apps_stage = 0;
++volatile int native_staged_apps_dirs = 0;
++volatile int native_staged_apps_files = 0;
++volatile int native_staged_apps_mib = 0;
++volatile int native_staged_apps_failed = 0;
++volatile int native_staged_apps_error = 0;
++static uint64_t native_staged_apps_bytes;
++char native_staged_apps_path[96];   /* the file being copied, for the boot log */
++static const char native_staged_apps_marker[] = "/private/var/db/.sheng-staged-apps";
++#define NATIVE_STAGED_APPS_OWNER 501
++static void
++native_staged_apps_fail(int error)
++{
++	native_staged_apps_failed++;
++	native_staged_apps_error = error;
++}
++static int
++native_staged_apps_mkdir(proc_t p, user_addr_t scratch, const char *path)
++{
++	/* The scratch is one 4 KiB page; the mount arguments above end below 0xa00. */
++	struct mkdir_args request = {.path = scratch + 0xa00, .mode = 0755};
++	int32_t result = 0;
++	int error = copyout(path, request.path, strlen(path) + 1);
++	if (!error) {
++		error = mkdir(p, &request, &result);
++	}
++	if (error && error != EEXIST) {
++		return error;
++	}
++	vnode_t vp = NULLVP;
++	error = vnode_lookup(path, VNODE_LOOKUP_NOFOLLOW, &vp, vfs_context_current());
++	if (!error) {
++		struct vnode_attr va;
++		VATTR_INIT(&va);
++		VATTR_SET(&va, va_uid, NATIVE_STAGED_APPS_OWNER);
++		VATTR_SET(&va, va_gid, NATIVE_STAGED_APPS_OWNER);
++		error = vnode_setattr(vp, &va, vfs_context_current());
++		vnode_put(vp);
++	}
++	return error;
++}
++/* Reads to the end of the source rather than trusting a size: most of these files are compressed on the OS volume. */
++static int
++native_staged_apps_file(vnode_t source, const char *path, int mode, uint8_t *buffer, uint32_t chunk, vfs_context_t ctx)
++{
++	int error = VNOP_OPEN(source, FREAD, ctx);
++	if (error) {
++		return error;
++	}
++	vnode_t vp = NULLVP;
++	size_t length = strlen(path);
++	strlcpy(native_staged_apps_path, path + (length > sizeof(native_staged_apps_path) - 1 ? length - (sizeof(native_staged_apps_path) - 1) : 0),
++	    sizeof(native_staged_apps_path));
++	error = vnode_open(path, O_CREAT | O_TRUNC | FWRITE | O_NOFOLLOW, mode, 0, &vp, ctx);
++	for (off_t at = 0; !error;) {
++		int resid = 0;
++		error = vn_rdwr(UIO_READ, source, (caddr_t)buffer, (int)chunk, at, UIO_SYSSPACE, IO_NOAUTH, vfs_context_ucred(ctx), &resid,
++		    vfs_context_proc(ctx));
++		int length = (int)chunk - resid;
++		if (error || !length) {
++			break;
++		}
++		error = vn_rdwr(UIO_WRITE, vp, (caddr_t)buffer, length, at, UIO_SYSSPACE, IO_NOAUTH | IO_UNIT, vfs_context_ucred(ctx), &resid,
++		    vfs_context_proc(ctx));
++		if (!error && resid) {
++			error = EIO;
++		}
++		at += length;
++		native_staged_apps_bytes += (uint64_t)length;
++	}
++	if (vp) {
++		if (!error) {
++			struct vnode_attr va;
++			VATTR_INIT(&va);
++			VATTR_SET(&va, va_mode, mode);
++			VATTR_SET(&va, va_uid, NATIVE_STAGED_APPS_OWNER);
++			VATTR_SET(&va, va_gid, NATIVE_STAGED_APPS_OWNER);
++			error = vnode_setattr(vp, &va, ctx);
++		}
++		/* Each file goes to the medium before the next: without it the copy piled up dirty pages until it stalled (int-220). */
++		if (!error) {
++			error = VNOP_FSYNC(vp, MNT_WAIT, ctx);
++		}
++		int close_error = vnode_close(vp, FWRITE, ctx);
++		if (!error) {
++			error = close_error;
++		}
++	}
++	VNOP_CLOSE(source, FREAD, ctx);
++	return error;
++}
++/* Directories still to copy, as paths relative to the staged directory: the walk is iterative, because APFS operations need much of the
++ * kernel stack and a recursion as deep as the app bundles overflowed it (int-221). */
++struct native_staged_apps_pending {
++	char *pool;
++	uint32_t *at;
++	uint32_t used, count;
++};
++#define NATIVE_STAGED_APPS_POOL (2 * 1024 * 1024)
++#define NATIVE_STAGED_APPS_DIRS 16384
++/* Copies the entries of DIR into the Data directory PATH (appending each name to PATH and cutting it off again) and queues its
++ * subdirectories, whose source-relative paths start at REL inside PATH. */
++static void
++native_staged_apps_dir(proc_t p, user_addr_t scratch, vnode_t dir, char *path, size_t path_size, size_t rel,
++    struct native_staged_apps_pending *pending, uint8_t *entries, uint32_t entries_size, uint8_t *buffer, uint32_t chunk, vfs_context_t ctx)
++{
++	size_t base = strlen(path);
++	int error = VNOP_OPEN(dir, FREAD, ctx);
++	if (error) {
++		native_staged_apps_fail(error);
++		return;
++	}
++	off_t offset = 0;
++	for (int eof = 0; !error && !eof;) {
++		uio_t uio = uio_create(1, offset, UIO_SYSSPACE, UIO_READ);
++		if (!uio) {
++			error = ENOMEM;
++			break;
++		}
++		uio_addiov(uio, CAST_USER_ADDR_T(entries), entries_size);
++		int count = 0;
++		error = vnode_readdir64(dir, uio, VNODE_READDIR_EXTENDED, &eof, &count, ctx);
++		uint32_t filled = entries_size - (uint32_t)uio_resid(uio);
++		offset = uio_offset(uio);
++		uio_free(uio);
++		if (error || !filled) {
++			break;
++		}
++		for (uint32_t at = 0; at + offsetof(struct direntry, d_name) < filled;) {
++			struct direntry *entry = (struct direntry *)(entries + at);
++			if (!entry->d_reclen || at + entry->d_reclen > filled) {
++				error = EINVAL;
++				break;
++			}
++			at += entry->d_reclen;
++			const char *name = entry->d_name;
++			if (!entry->d_ino || !strcmp(name, ".") || !strcmp(name, "..")) {
++				continue;
++			}
++			if (base + 1 + strlen(name) >= path_size) {
++				native_staged_apps_fail(ENAMETOOLONG);
++				continue;
++			}
++			path[base] = '/';
++			strlcpy(path + base + 1, name, path_size - base - 1);
++			vnode_t child = NULLVP;
++			int child_error = vnode_lookupat(name, VNODE_LOOKUP_NOFOLLOW | VNODE_LOOKUP_NOCROSSMOUNT, &child, ctx, dir);
++			if (!child_error) {
++				struct vnode_attr va;
++				VATTR_INIT(&va);
++				VATTR_WANTED(&va, va_mode);
++				child_error = vnode_getattr(child, &va, ctx);
++				int mode = VATTR_IS_SUPPORTED(&va, va_mode) ? (int)(va.va_mode & 0777) : 0644;
++				if (child_error) {
++				} else if (vnode_vtype(child) == VDIR) {
++					child_error = native_staged_apps_mkdir(p, scratch, path);
++					size_t length = strlen(path + rel) + 1;
++					if (!child_error && (pending->count == NATIVE_STAGED_APPS_DIRS || NATIVE_STAGED_APPS_POOL - pending->used < length)) {
++						child_error = ENOSPC;
++					}
++					if (!child_error) {
++						memcpy(pending->pool + pending->used, path + rel, length);
++						pending->at[pending->count++] = pending->used;
++						pending->used += (uint32_t)length;
++						native_staged_apps_dirs++;
++					}
++				} else if (vnode_vtype(child) == VREG) {
++					child_error = native_staged_apps_file(child, path, mode, buffer, chunk, ctx);
++					if (!child_error) {
++						native_staged_apps_files++;
++						native_staged_apps_mib = (int)(native_staged_apps_bytes >> 20);
++					}
++				} else {
++					child_error = ENOTSUP;
++				}
++				vnode_put(child);
++			}
++			if (child_error) {
++				native_staged_apps_fail(child_error);
++			}
++			path[base] = '\0';
++		}
++	}
++	if (error) {
++		native_staged_apps_fail(error);
++	}
++	VNOP_CLOSE(dir, FREAD, ctx);
++}
++/* Copies the tree below SOURCE into the Data directory PATH, which exists. */
++static void
++native_staged_apps_walk(proc_t p, user_addr_t scratch, vnode_t source, char *path, size_t path_size, uint8_t *buffer, uint32_t chunk,
++    vfs_context_t ctx)
++{
++	const uint32_t entries_size = 8192;
++	struct native_staged_apps_pending pending = {
++		.pool = kalloc_data(NATIVE_STAGED_APPS_POOL, Z_WAITOK),
++		.at = kalloc_data(NATIVE_STAGED_APPS_DIRS * sizeof(uint32_t), Z_WAITOK),
++	};
++	uint8_t *entries = kalloc_data(entries_size, Z_WAITOK);
++	size_t root = strlen(path);
++	if (pending.pool && pending.at && entries) {
++		native_staged_apps_dir(p, scratch, source, path, path_size, root + 1, &pending, entries, entries_size, buffer, chunk, ctx);
++		while (pending.count) {
++			const char *rel = pending.pool + pending.at[--pending.count];
++			if (root + 1 + strlen(rel) >= path_size) {
++				native_staged_apps_fail(ENAMETOOLONG);
++				continue;
++			}
++			path[root] = '/';
++			strlcpy(path + root + 1, rel, path_size - root - 1);
++			vnode_t dir = NULLVP;
++			int error = vnode_lookupat(rel, VNODE_LOOKUP_NOFOLLOW | VNODE_LOOKUP_NOCROSSMOUNT, &dir, ctx, source);
++			if (!error) {
++				native_staged_apps_dir(p, scratch, dir, path, path_size, root + 1, &pending, entries, entries_size, buffer, chunk, ctx);
++				vnode_put(dir);
++			} else {
++				native_staged_apps_fail(error);
++			}
++			path[root] = '\0';
++		}
++	} else {
++		native_staged_apps_fail(ENOMEM);
++	}
++	if (entries) {
++		kfree_data(entries, entries_size);
++	}
++	if (pending.at) {
++		kfree_data(pending.at, NATIVE_STAGED_APPS_DIRS * sizeof(uint32_t));
++	}
++	if (pending.pool) {
++		kfree_data(pending.pool, NATIVE_STAGED_APPS_POOL);
++	}
++}
++static void
++native_staged_apps_prepare(proc_t p, user_addr_t scratch, mount_t data_mount)
++{
++	uint32_t enabled = 0;
++	if (!PE_parse_boot_argn("staged-apps", &enabled, sizeof(enabled)) || enabled != 1) {
++		return;
++	}
++	vfs_context_t ctx = vfs_context_current();
++	vnode_t vp = NULLVP, covered = data_mount->mnt_vnodecovered;
++	if (!vnode_lookup(native_staged_apps_marker, VNODE_LOOKUP_NOFOLLOW, &vp, ctx)) {
++		vnode_put(vp);
++		native_staged_apps_stage = 3;
++		return;
++	}
++	int error = covered ? vnode_getwithref(covered) : ENOENT;
++	if (!error) {
++		error = vnode_lookupat("staged_system_apps", VNODE_LOOKUP_NOFOLLOW | VNODE_LOOKUP_NOCROSSMOUNT, &vp, ctx, covered);
++		vnode_put(covered);
++	}
++	if (!error && vnode_vtype(vp) != VDIR) {
++		vnode_put(vp);
++		error = ENOTDIR;
++	}
++	if (error) {
++		native_staged_apps_error = error;
++		native_staged_apps_stage = -1;
++		return;
++	}
++	const uint32_t chunk = 1024 * 1024;
++	uint8_t *buffer = kalloc_data(chunk, Z_WAITOK);
++	char *path = kalloc_data(MAXPATHLEN, Z_WAITOK);
++	if (buffer && path) {
++		native_staged_apps_stage = 1;
++		strlcpy(path, "/private/var/staged_system_apps", MAXPATHLEN);
++		error = native_staged_apps_mkdir(p, scratch, path);
++		if (error) {
++			native_staged_apps_fail(error);
++		} else {
++			native_staged_apps_walk(p, scratch, vp, path, MAXPATHLEN, buffer, chunk, ctx);
++		}
++		if (!native_staged_apps_failed) {
++			vnode_t marker = NULLVP;
++			error = vnode_open(native_staged_apps_marker, O_CREAT | O_TRUNC | FWRITE | O_NOFOLLOW, 0644, 0, &marker, ctx);
++			if (!error) {
++				error = vnode_close(marker, FWRITE, ctx);
++			}
++			if (error) {
++				native_staged_apps_fail(error);
++			} else {
++				native_staged_apps_stage = 2;
++			}
++		}
++	} else {
++		native_staged_apps_stage = -2;
++	}
++	if (buffer) {
++		kfree_data(buffer, chunk);
++	}
++	if (path) {
++		kfree_data(path, MAXPATHLEN);
++	}
++	vnode_put(vp);
++}
++
++
++static void perseus_write_disabled_plist(proc_t p, user_addr_t s, const char *plist_xml) {
++	static const char mk[] = "/private/var/db/.perseus-disabled-v4";
++	static const char u2[] = "/private/var/db/com.apple.xpc.launchd/disabled.migrated";
++	int32_t rv = 0;
++	if (copyout(mk, s, sizeof(mk))) return;
++	struct open_args op = { .path = s, .flags = O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, .mode = 0644 };
++	if (open(p, &op, &rv) != 0) return;
++	struct close_args cl = { .fd = rv }; (void)sys_close(p, &cl, &rv);
++	vnode_t vp = NULLVP;
++	vfs_context_t ctx = vfs_context_current();
++	if (vnode_open("/private/var/db/com.apple.xpc.launchd/disabled.plist", O_CREAT | O_TRUNC | O_RDWR, 0644, 0, &vp, ctx) == 0 && vp != NULLVP) {
++		(void)vn_rdwr(UIO_WRITE, vp, __DECONST(caddr_t, plist_xml), (int)strlen(plist_xml), 0, UIO_SYSSPACE, IO_NODELOCKED, vfs_context_ucred(ctx), NULL, p);
++		struct vnode_attr va;
++		VATTR_INIT(&va);
++		VATTR_SET(&va, va_mode, 0644);
++		VATTR_SET(&va, va_uid, 0);
++		VATTR_SET(&va, va_gid, 0);
++		(void)vnode_setattr(vp, &va, ctx);
++		(void)VNOP_FSYNC(vp, MNT_WAIT, ctx);
++		(void)vnode_close(vp, FWRITE, ctx);
++	}
++	struct unlink_args ua = { .path = s };
++	if (!copyout(u2, s, sizeof(u2))) (void)unlink(p, &ua, &rv);
++}
 +static void
 +perseus_early_mounts(proc_t p, user_addr_t scratch)
 +{
@@ -72,6 +480,8 @@
 +	} else {
 +		printf("perseus: SystemOS IOMedia not found\n");
 +	}
++
++	/* 1b. Using upstream staged-apps=1 native migration. */
 +
 +	/* 2. Plain RW mount of writable HFS+ Data GPT partition onto /private/var (NOT MNT_UNION!) */
 +	if (perseus_find_iomedia_bsd_name("Content", "48465300-0000-11AA-AA11-00306543ECAC", dev_path, sizeof(dev_path))) {
@@ -201,7 +611,6 @@
 +				    "<plist version=\"1.0\"><dict>"
 +				    "<key>com.apple.watchdogd</key><true/>"
 +				    "<key>com.apple.CommCenter</key><true/>"
-+				    "<key>com.apple.mediaserverd</key><true/>"
 +				    "<key>com.apple.assistantd</key><true/>"
 +				    "<key>com.apple.ScreenTimeAgent</key><true/>"
 +				    "<key>com.apple.liveactivitiesd</key><true/>"
@@ -235,10 +644,16 @@
 +				    "<key>com.apple.duetexpertd</key><true/>"
 +				    "<key>com.apple.modelcatalogd</key><true/>"
 +				    "<key>com.apple.cameracaptured</key><true/>"
++				    "<key>com.apple.mediaserverd</key><true/>"
++				    "<key>com.apple.ReportCrash</key><true/>"
++				    "<key>com.apple.ReportMemoryException</key><true/>"
++				    "<key>com.apple.coresymbolicationd</key><true/>"
++				    "<key>com.apple.osanalyticshelper</key><true/>"
 +				    "</dict></plist>\n";
 +				perseus_seed_file(p, scratch, "/private/var/db/com.apple.xpc.launchd/disabled.plist", 0644, kDisabledPlist);
-+				perseus_seed_file(p, scratch, "/private/var/db/com.apple.xpc.launchd/disabled.migrated", 0644, "");
-+				static const char kMigrationPlist[] =
++				perseus_write_disabled_plist(p, scratch, kDisabledPlist);
++				/* Do not seed disabled.migrated on iOS 16 so launchd honors disabled.plist */
++				static const char __unused kMigrationPlist[] =
 +				    "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
 +				    "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
 +				    "<plist version=\"1.0\"><dict>"
@@ -266,7 +681,6 @@
 +				    "<key>SBDontDimOrLockOnAC</key><true/>"
 +				    "<key>SBDisableIdleSleep</key><true/>"
 +				    "</dict></plist>\n";
-+				perseus_seed_file(p, scratch, "/private/var/mobile/Library/Preferences/com.apple.migration.plist", 0644, kMigrationPlist);
 +				perseus_seed_file(p, scratch, "/private/var/mobile/Library/Preferences/com.apple.purplebuddy.plist", 0644, kBuddyPlist);
 +				perseus_seed_file(p, scratch, "/private/var/mobile/Library/Preferences/com.apple.springboard.plist", 0644, kSpringBoardPlist);
 +				{
@@ -319,6 +733,30 @@
 +					}
 +				}
 +				printf("perseus: seeded RW /private/var skeleton (%zu dirs)\n", sizeof(kDirs) / sizeof(kDirs[0]));
++				{
++					vnode_t dr = NULLVP;
++					if (!vnode_lookup("/private/var", VNODE_LOOKUP_NOFOLLOW, &dr, vfs_context_current()) && dr) {
++						if (vnode_mount(dr)) native_staged_apps_prepare(p, scratch, vnode_mount(dr));
++						vnode_put(dr);
++					}
++					printf("perseus: staged-apps st=%d d=%d f=%d m=%d fl=%d e=%d\n",
++					    native_staged_apps_stage, native_staged_apps_dirs, native_staged_apps_files,
++					    native_staged_apps_mib, native_staged_apps_failed, native_staged_apps_error);
++					if (native_staged_apps_stage == 2) {
++						static const char *u[] = {
++							"/private/var/mobile/Library/Preferences/com.apple.migration.plist",
++							"/private/var/installd/Library/MobileInstallation/LastBuildInfo.plist",
++							"/private/var/db/.perseus-ls-uuid-v3",
++						};
++						for (size_t k = 0; k < 3; k++) {
++							struct unlink_args ua = { .path = scratch + 0x100 };
++							if (!copyout(u[k], ua.path, strlen(u[k]) + 1)) (void)unlink(p, &ua, &retval);
++						}
++					}
++				}
++				perseus_ls_drop(p, scratch);
++				if (native_staged_apps_stage != 0)
++					g_perseus_ls_drop_status = native_staged_apps_stage * 1000 + (native_staged_apps_failed ? native_staged_apps_failed : native_staged_apps_mib);
 +			}
 +		}
 +	} else {
@@ -333,7 +771,7 @@
  void
  load_init_program(proc_t p)
  {
-@@ -6883,6 +7154,7 @@
+@@ -6883,6 +7652,7 @@
  #if CONFIG_MEMORYSTATUS
  	(void) memorystatus_init_at_boot_snapshot();
  #endif /* CONFIG_MEMORYSTATUS */

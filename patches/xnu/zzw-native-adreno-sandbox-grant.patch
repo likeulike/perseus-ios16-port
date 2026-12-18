@@ -2,7 +2,7 @@ diff --git a/iokit/Kernel/IOUserClient.cpp b/iokit/Kernel/IOUserClient.cpp
 index e7d6592..f940ab2 100644
 --- a/iokit/Kernel/IOUserClient.cpp
 +++ b/iokit/Kernel/IOUserClient.cpp
-@@ -4325,6 +4325,39 @@ is_io_service_set_authorization_id(
+@@ -4325,6 +4325,42 @@ is_io_service_set_authorization_id(
  }
  
  /* Routine io_service_open_ndr */
@@ -20,10 +20,13 @@ index e7d6592..f940ab2 100644
 +	if (!list) {
 +		return false;
 +	}
++	proc_selfname(name, sizeof(name));
++	if (strncmp(name, "mediaserverd", 12) == 0 && name[12] == 0) {
++		return false;
++	}
 +	if (list->isEqualTo("*")) {
 +		return true;
 +	}
-+	proc_selfname(name, sizeof(name));
 +	for (const char * at = list->getCStringNoCopy(); *at;) {
 +		size_t length = 0;
 +		while (at[length] && at[length] != ',') {

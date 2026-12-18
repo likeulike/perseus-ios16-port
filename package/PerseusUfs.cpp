@@ -65,6 +65,8 @@ static uint8_t *gDmaVirt = nullptr;
 static uint64_t gDmaPhys = 0;
 static IOLock *gIoLock = nullptr;
 static uint8_t gTaskTag = 1;
+extern "C" uint32_t g_perseus_hfs_attrs_pre = 0;
+extern "C" uint32_t g_perseus_hfs_attrs_post = 0;
 static bool gOnline = false;
 
 static inline uint32_t r32(uint32_t off) {
@@ -299,14 +301,22 @@ public:
                 if (vh[0] == 'H' && (vh[1] == '+' || vh[1] == 'X')) {
                     uint32_t attrs = ((uint32_t)vh[4] << 24) | ((uint32_t)vh[5] << 16) |
                                      ((uint32_t)vh[6] << 8) | (uint32_t)vh[7];
-                    uint32_t clean = (attrs | 0x00000100U) & ~0x00008800U;
+                    /* Clear the software-lock (0x8000) and inconsistent (0x800) bits,
+                     * but PRESERVE bit 0x100 (kHFSVolumeUnmountedBit): clearing 0x100
+                     * made HFS+ skip journal replay and roll back recent app metadata
+                     * after any unclean power-off. A dirty volume (0x100 clear) now
+                     * keeps 0x100 clear so hfs.kext can replay its journal. */
+                    uint32_t clean = attrs & ~0x00008800U;
+                    g_perseus_hfs_attrs_pre = attrs;
+                    g_perseus_hfs_attrs_post = clean;
                     if (clean != attrs) {
                         vh[4] = (uint8_t)(clean >> 24);
                         vh[5] = (uint8_t)(clean >> 16);
                         vh[6] = (uint8_t)(clean >> 8);
                         vh[7] = (uint8_t)(clean);
                         if (ufsRwRaw(0, winLbaBase + 5, 1, true) == kIOReturnSuccess) {
-                            IOLog("PerseusUfs: cleared dirty HFS+ bit (0x%x -> 0x%x)\n", attrs, clean);
+                            IOLog("PerseusUfs: HFS+ attrs 0x%x -> 0x%x (unmounted=%u)\n",
+                                  attrs, clean, (clean & 0x100U) ? 1u : 0u);
                         }
                     }
                 }
@@ -314,7 +324,18 @@ public:
             IOLockUnlock(gIoLock);
         }
 
-        setProperty("Protocol Characteristics", OSDictionary::withCapacity(2));
+        if (OSDictionary *proto = OSDictionary::withCapacity(2)) {
+            setProperty("Protocol Characteristics", proto);
+            proto->release();
+        }
+        if (OSDictionary *devChar = OSDictionary::withCapacity(2)) {
+            if (OSString *ssd = OSString::withCString(kIOPropertyMediumTypeSolidStateKey)) {
+                devChar->setObject(kIOPropertyMediumTypeKey, ssd);
+                ssd->release();
+            }
+            setProperty(kIOPropertyDeviceCharacteristicsKey, devChar);
+            devChar->release();
+        }
         registerService();
         IOLog("PerseusUfs: registered %s (@ 0x%llx, %llu 4K blocks, %s)\n",
               winName, (unsigned long long)winLbaBase, (unsigned long long)winUfsBlocks,
@@ -395,7 +416,7 @@ public:
     }
     IOReturn reportRemovability(bool *isRemovable) override { *isRemovable = false; return kIOReturnSuccess; }
     IOReturn reportWriteProtection(bool *isWriteProtected) override { *isWriteProtected = winReadOnly; return kIOReturnSuccess; }
-    IOReturn getWriteCacheState(bool *enabled) override { *enabled = false; return kIOReturnSuccess; }
+    IOReturn getWriteCacheState(bool *enabled) override { *enabled = true; return kIOReturnSuccess; }
     IOReturn setWriteCacheState(bool) override { return kIOReturnUnsupported; }
 };
 

@@ -1,5 +1,5 @@
 diff --git a/NativeGOPPresenter.cpp b/NativeGOPPresenter.cpp
-index 01629b3..f0fa8eb 100644
+index 01629b3..411fda4 100644
 --- a/NativeGOPPresenter.cpp
 +++ b/NativeGOPPresenter.cpp
 @@ -42,7 +42,7 @@ class NativeGOPPresenter : public IOService {
@@ -26,7 +26,7 @@ index 01629b3..f0fa8eb 100644
      bool offer(void *display,IOMemoryDescriptor *,uint64_t stride,uint32_t width,uint32_t height,uint32_t format);
  private:
      IOReturn transfer(task_t,const NGPPresent &,NGPTransfer *);
-@@ -147,7 +148,7 @@ bool NativeGOPPresenter::offer(void *display,IOMemoryDescriptor *memory,uint64_t
+@@ -147,12 +148,13 @@ bool NativeGOPPresenter::offer(void *display,IOMemoryDescriptor *memory,uint64_t
      bool accepted=online && gpuClient && !swap.offered;
      if(accepted) {
          memory->retain();
@@ -35,7 +35,13 @@ index 01629b3..f0fa8eb 100644
          native_gop_gpu_offers=native_gop_gpu_offers+1;
          IOLockWakeup(gate,&swap,false);
      }
-@@ -184,7 +185,7 @@ IOReturn NativeGOPPresenter::waitSwap(task_t task,uint64_t timeoutMs,NGPSwap *ou
+     IOLockUnlock(gate);return accepted;
+ }
++extern "C" void perseus_dpu_wait_latch(void) __attribute__((weak_import));
+ IOReturn NativeGOPPresenter::waitSwap(task_t task,uint64_t timeoutMs,NGPSwap *out) {
+     if(!gpuMode)return kIOReturnUnsupported;
+     if(timeoutMs>1000)timeoutMs=1000;
+@@ -184,7 +186,7 @@ IOReturn NativeGOPPresenter::waitSwap(task_t task,uint64_t timeoutMs,NGPSwap *ou
      }
      if(!online) {IOLockUnlock(gate);return kIOReturnNotReady;}
      native_gop_wait_reasons[3]=native_gop_wait_reasons[3]+1;
@@ -44,12 +50,18 @@ index 01629b3..f0fa8eb 100644
      IOMemoryDescriptor *memory=swap.memory;memory->retain();
      const uint64_t sequence=swap.sequence,stride=swap.stride;const uint32_t width=swap.width,height=swap.height,format=swap.format;
      IOMemoryMap *map=nullptr;uint32_t id=0;
-@@ -217,14 +218,19 @@ IOReturn NativeGOPPresenter::waitSwap(task_t task,uint64_t timeoutMs,NGPSwap *ou
+@@ -215,16 +217,24 @@ IOReturn NativeGOPPresenter::waitSwap(task_t task,uint64_t timeoutMs,NGPSwap *ou
+     swap.map=map;
+     out->sequence=sequence;out->address=map->getVirtualAddress();out->bytes=map->getLength();out->stride=stride;
      out->width=width;out->height=height;out->format=format;out->reserved=id;
-     IOLockUnlock(gate);return kIOReturnSuccess;
+-    IOLockUnlock(gate);return kIOReturnSuccess;
++    IOLockUnlock(gate);
++    if(&perseus_dpu_wait_latch) perseus_dpu_wait_latch();
++    return kIOReturnSuccess;
  }
 -IOReturn NativeGOPPresenter::completeSwap(uint64_t sequence,int status) {
 +extern "C" uint64_t perseus_dpu_dblbuf_size(uint64_t basePhys,uint64_t singleBytes) __attribute__((weak_import));
++extern "C" bool perseus_dpu_qseed3_mode(uint64_t basePhys,uint64_t *w,uint64_t *h,uint64_t *stride,uint64_t *bytes) __attribute__((weak_import));
 +extern "C" void perseus_dpu_flip(uint32_t fbIdx) __attribute__((weak_import));
 +IOReturn NativeGOPPresenter::completeSwap(uint64_t sequence,int status,uint32_t fbTag) {
      IOLockLock(gate);
@@ -66,7 +78,7 @@ index 01629b3..f0fa8eb 100644
      native_legacy_gpu_complete(done.display,status);return kIOReturnSuccess;
  }
  // The client went away with a frame outstanding: the display driver is told it failed, so it can use its own path instead of waiting forever.
-@@ -263,9 +269,15 @@ IOReturn NativeGOPPresenter::handoffCall(uint32_t op,task_t task,const void *in,
+@@ -263,9 +273,17 @@ IOReturn NativeGOPPresenter::handoffCall(uint32_t op,task_t task,const void *in,
      NativeGOPPresenter *p=gHandoff;
      if(!p || !p->gpuMode || !p->online)return kIOReturnNotReady;
      switch(op) {
@@ -75,7 +87,9 @@ index 01629b3..f0fa8eb 100644
          if(inSize || !out || outSize!=sizeof(NGPMode))return kIOReturnBadArgument;
 -        memcpy(out,&p->mode,sizeof(NGPMode));return kIOReturnSuccess;
 +        NGPMode m=p->mode;
-+        if(&perseus_dpu_dblbuf_size && p->mapping) {
++        if(&perseus_dpu_qseed3_mode && p->mapping &&
++           perseus_dpu_qseed3_mode(p->mapping->getPhysicalAddress(),&m.width,&m.height,&m.stride,&m.bytes)) {
++        } else if(&perseus_dpu_dblbuf_size && p->mapping) {
 +            uint64_t dbl=perseus_dpu_dblbuf_size(p->mapping->getPhysicalAddress(),m.bytes);
 +            if(dbl>m.bytes) m.bytes=dbl;
 +        }
@@ -84,7 +98,7 @@ index 01629b3..f0fa8eb 100644
      case NGP_METHOD_WAIT_SWAP: {
          if(!in || inSize!=sizeof(NGPWait) || !out || outSize!=sizeof(NGPSwap))return kIOReturnBadArgument;
          NGPWait q={};NGPSwap swap={};memcpy(&q,in,sizeof(q));
-@@ -275,7 +287,7 @@ IOReturn NativeGOPPresenter::handoffCall(uint32_t op,task_t task,const void *in,
+@@ -275,7 +293,7 @@ IOReturn NativeGOPPresenter::handoffCall(uint32_t op,task_t task,const void *in,
      case NGP_METHOD_COMPLETE_SWAP: {
          if(!in || inSize!=sizeof(NGPComplete) || outSize)return kIOReturnBadArgument;
          NGPComplete q={};memcpy(&q,in,sizeof(q));
@@ -93,7 +107,7 @@ index 01629b3..f0fa8eb 100644
      }
      default:return kIOReturnUnsupported;
      }
-@@ -284,6 +296,14 @@ IOReturn NativeGOPPresenter::handoffCall(uint32_t op,task_t task,const void *in,
+@@ -284,6 +302,14 @@ IOReturn NativeGOPPresenter::handoffCall(uint32_t op,task_t task,const void *in,
  IOMemoryDescriptor *NativeGOPPresenter::handoffMemory() {
      NativeGOPPresenter *p=gHandoff;
      if(!p || !p->gpuMode || !p->online || !p->mapping)return nullptr;
@@ -108,7 +122,7 @@ index 01629b3..f0fa8eb 100644
      IOMemoryDescriptor *memory=p->mapping->getMemoryDescriptor();
      if(memory)memory->retain();
      return memory;
-@@ -291,7 +311,23 @@ IOMemoryDescriptor *NativeGOPPresenter::handoffMemory() {
+@@ -291,7 +317,23 @@ IOMemoryDescriptor *NativeGOPPresenter::handoffMemory() {
  extern "C" IOReturn native_gop_handoff_call(uint32_t op,task_t task,const void *in,size_t inSize,void *out,size_t outSize) {
      return NativeGOPPresenter::handoffCall(op,task,in,inSize,out,outSize);
  }
@@ -133,10 +147,17 @@ index 01629b3..f0fa8eb 100644
      if(!out || type)return kIOReturnBadArgument;
      *out=nullptr;NativeGOPClient *client=new NativeGOPClient;if(!client)return kIOReturnNoMemory;
 diff --git a/NativeLegacyDisplay.cpp b/NativeLegacyDisplay.cpp
-index a26472a..cfc6540 100644
+index a26472a..c070237 100644
 --- a/NativeLegacyDisplay.cpp
 +++ b/NativeLegacyDisplay.cpp
-@@ -58,6 +58,7 @@ extern "C" void native_legacy_retirement_observed(IOService *);
+@@ -1,3 +1,6 @@
++extern "C" void perseus_dpu_flip(unsigned int fbIdx) __attribute__((weak_import));
++extern "C" void perseus_dpu_fade_out(void) __attribute__((weak_import));
++extern "C" void perseus_gpu_note_display_wait(void) __attribute__((weak_import));
+ #define NATIVE_GPU_TRACE_OPTIONAL
+ #include "NativeGpuTrace.h"
+ #include "NativeLegacyRequest.h"
+@@ -58,6 +61,7 @@ extern "C" void native_legacy_retirement_observed(IOService *);
  // client reports the GPU copy done (native_legacy_gpu_complete). A refused offer or a failed copy uses the CPU copy below and is counted.
  // format: NGP_BGRX8888, or for a half-float surface NGP_RGBA16F_LINEAR / NGP_RGBA16F_ENCODED (the client converts it on the GPU).
  extern "C" bool native_legacy_gpu_offer(void *display,IOMemoryDescriptor *,uint64_t stride,uint32_t width,uint32_t height,uint32_t format);
@@ -144,7 +165,62 @@ index a26472a..cfc6540 100644
  // The compositor's swapped surfaces, for a display that fetches them itself: [0] distinct surfaces seen, [1] swaps checked; for the first four, at
  // [2 + 3 * k]: allocation bytes, physical segments, largest segment (KiB). The pages are wired for the count and released.
  extern "C" {volatile uint32_t native_legacy_surfaces[14];}
-@@ -1489,7 +1490,7 @@ public:
+@@ -445,7 +449,7 @@ extern "C" void native_legacy_direct_snapshot(void);
+ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
+     OSDeclareDefaultStructors(NativeLegacyDisplay)
+     IOMemoryMap *bootMapping=nullptr;
+-    void *shadow=nullptr;uint64_t shadowBytes=0;bool shadowValid=false;
++    void *shadow=nullptr;uint64_t shadowBytes=0;bool shadowValid=false;bool displayBlanked=false;
+     bool primary=false;
+     bool logicalPM=false;
+     bool transferred=false;
+@@ -813,14 +817,12 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
+             const auto rel=d->snapshotPin.end();
+             if(rel.retireRequest) {
+                 const auto *req=static_cast<const OriginalLegacySwapRequest *>(rel.retireRequest);
+-                if(d->retireSwap(req,true,rel.retireTime)) {
+-                    if(d->stagedRequest) {
+-                        if(d->stagedReady)d->flipStagedNow();
+-                    } else {
+-                        d->transferred=false;
+-                        d->timedKickDeferred=false;
+-                        d->kickSwapQueue();
+-                    }
++                if(!d->retireSwap(req,true,rel.retireTime))d->removeValidated(req);
++                if(d->stagedRequest) { if(d->stagedReady)d->flipStagedNow(); }
++                else {
++                    d->transferred=false; d->timedKickDeferred=false;
++                    const OriginalLegacySwapRequest *head=d->pendingSwapRequest();
++                    if(head && head!=req)d->kickSwapQueue();
+                 }
+             } else if(rel.rekick && !d->transferred) {
+                 d->kickSwapQueue();
+@@ -985,7 +987,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
+             }
+             fenceFor=nullptr;return true;
+         }
+-        if(!fenceSince) {fenceSince=mach_absolute_time();__atomic_store_n(&native_legacy_last_display_wait,fenceSince,__ATOMIC_RELAXED);native_legacy_direct[9]=native_legacy_direct[9]+1;stat(6);note(2,-1,request);}
++        if(!fenceSince) {fenceSince=mach_absolute_time();__atomic_store_n(&native_legacy_last_display_wait,fenceSince,__ATOMIC_RELAXED);if(&perseus_gpu_note_display_wait)perseus_gpu_note_display_wait();native_legacy_direct[9]=native_legacy_direct[9]+1;stat(6);note(2,-1,request);}
+         uint64_t ns=0;absolutetime_to_nanoseconds(mach_absolute_time()-fenceSince,&ns);
+         if(ns>=250000000ull && !fenceSlow) {
+             gpuTraceEvent(GpuTraceDisplayFence,0,traceId(request),2,fenceTarget,submitted,retired,ns,detail[0],detail[1],detail[2]);
+@@ -1265,7 +1267,14 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
+             const void *wouldReturn=seq?scanReturn.peekRetired(seq):nullptr;
+             if(snapshotPin.deferRetireIfNeeded(request,confirmedTime,prevShown,shownSlot,wouldReturn))return;
+         }
+-        if(!retireSwap(request,true,confirmedTime))return;
++        if(!retireSwap(request,true,confirmedTime)) {
++            removeValidated(request);
++            if(stagedRequest) { if(stagedReady)flipStagedNow(); return; }
++            transferred=false; timedKickDeferred=false;
++            const OriginalLegacySwapRequest *head=pendingSwapRequest();
++            if(head && head!=request)kickSwapQueue();
++            return;
++        }
+         if(stagedRequest) {
+             if(stagedReady) {
+                 flipStagedNow();
+@@ -1489,7 +1498,7 @@ public:
          // Nothing in the family publishes IOMFBDisplayRefresh (its platform subclass does), and without it the render server keeps its own
          // 1/60 s heartbeat (int-210: refresh=0). Publish it before any client can find the display, only when vsync asks for more.
          unsigned hz=native_legacy_refresh_hz();
@@ -153,7 +229,7 @@ index a26472a..cfc6540 100644
          IOService::registerService(options);native_legacy_registration_observed(this);
      }
      bool isMainDisplay() override {return primary;}
-@@ -1501,7 +1502,7 @@ public:
+@@ -1501,7 +1510,7 @@ public:
      bool getRefreshAttributes(uint64_t *words,bool fixed) override {
          if(!IOMobileFramebufferLegacy::getRefreshAttributes(words,fixed) || !words)return false;
          unsigned hz=native_legacy_refresh_hz();
@@ -162,7 +238,7 @@ index a26472a..cfc6540 100644
          unsigned locked=0;PE_parse_boot_argn("vsync-fixed",&locked,sizeof(locked));
          const uint64_t interval=(1ull<<32)/hz;
          uint64_t machTime=0;nanoseconds_to_absolutetime(interval*1000000000ull>>32,&machTime);
-@@ -1554,16 +1555,18 @@ public:
+@@ -1554,19 +1563,24 @@ public:
              uint32_t bw=0,bh=0;getDisplayDimensions(&bw,&bh);
              uint64_t blankLength=(uint64_t)bw*bh*4;
              if(PE_current_console(&blank) || blank.v_baseAddr!=bootMapping->getPhysicalAddress() ||
@@ -178,13 +254,27 @@ index a26472a..cfc6540 100644
              if(!native_legacy_prepare_scanout()) {native_legacy_transfer_observed(kIOReturnNotReady,request,0);return;}
              directToBoot();
              noteScanTaken(request,&scanBlank);
++            if(!displayBlanked && &perseus_dpu_fade_out) perseus_dpu_fade_out();
++            displayBlanked=true;
              if(!native_legacy_fill_pixels(reinterpret_cast<volatile void *>(bootMapping->getVirtualAddress()),
 -                bootMapping->getLength(),blank.v_rowBytes,bw,bh,0xff000000U)) {
 +                bootMapping->getLength(),blank.v_rowBytes,pbw,pbh,0xff000000U)) {
                  native_legacy_transfer_observed(kIOReturnBadArgument,request,0);return;
              }
              __asm__ volatile("dsb sy" ::: "memory");
-@@ -1587,8 +1590,8 @@ public:
++            if (&perseus_dpu_flip) perseus_dpu_flip(0);
+             shadowValid=false;
+             transferred=true;
+             native_legacy_frame_observed(1,0,0,0,0,0);
+@@ -1577,6 +1591,7 @@ public:
+             return;
+         }
+         if(!surface->metaCast("IOSurface"))return;
++        displayBlanked=false;
+         IOMemoryDescriptor *memory=native_legacy_surface_descriptor(surface);
+         PE_Video video={};
+         uint32_t width=0,height=0;getDisplayDimensions(&width,&height);
+@@ -1587,8 +1602,8 @@ public:
             native_legacy_surface_width(surface)<width || native_legacy_surface_height(surface)<height ||
             !nativeScanoutFormat(native_legacy_surface_format(surface),native_legacy_surface_planes(surface)) ||
             PE_current_console(&video) || video.v_baseAddr!=bootMapping->getPhysicalAddress() ||
@@ -195,7 +285,7 @@ index a26472a..cfc6540 100644
              native_legacy_transfer_observed(kIOReturnNotReady,request,0);return;
          }
          // The diagnostic renderer repaints the page over the scanout until it is told the system owns the display; the GPU path needs that as much
-@@ -1693,7 +1696,9 @@ public:
+@@ -1693,7 +1708,9 @@ public:
              finishTransfer(request,false,mach_absolute_time());
              return;
          }
@@ -206,7 +296,7 @@ index a26472a..cfc6540 100644
              bootMapping->getLength(),video.v_rowBytes,reinterpret_cast<const void *>(source->getVirtualAddress()),
              source->getLength(),sourceStride,width,height)) {
              OSSafeReleaseNULL(source);native_legacy_transfer_observed(kIOReturnBadArgument,request,0);return;
-@@ -1703,7 +1708,7 @@ public:
+@@ -1703,7 +1720,7 @@ public:
          }
          uint64_t copyStart;__asm__ volatile("isb\n\tmrs %0, cntpct_el0":"=r"(copyStart));
          uint64_t stored=UINT64_MAX;
@@ -215,7 +305,7 @@ index a26472a..cfc6540 100644
              // Store only what changed since the previous frame (the scanout memory is slow device memory).
              uint64_t need=(uint64_t)width*height*4;
              // Differential copy is opt-in (fb-diff=1): on hardware it reads the whole source every frame and was not faster
-@@ -1720,12 +1725,18 @@ public:
+@@ -1720,12 +1737,18 @@ public:
          }
          if(stored==UINT64_MAX) {
              shadowValid=false;
@@ -238,7 +328,39 @@ index a26472a..cfc6540 100644
          }
          __asm__ volatile("dsb sy" ::: "memory");
          {uint64_t copyEnd;__asm__ volatile("isb\n\tmrs %0, cntpct_el0":"=r"(copyEnd));native_legacy_copy_timing_observed(copyEnd-copyStart,stored);}
-@@ -1816,7 +1827,9 @@ public:
+@@ -1756,11 +1779,14 @@ public:
+     // Hands the pending head to the unchanged family's completion. Leaves transferred alone: the callers decide when the next frame may go.
+     uint64_t pendingSwapTime;    // no initializer: IOKit objects are zero-allocated
+     uint64_t pendingSwapAbsTime; // mach_absolute_time for relbufinfo_notify_dispatch
+-    bool retireSwap(const OriginalLegacySwapRequest *request,bool force,uint64_t confirmedTime=0) {
++    bool retirementEnabled(bool force) const {
+         unsigned retire=0,cpuPresent=0;
+         PE_parse_boot_argn("offline-legacy-retire",&retire,sizeof(retire));
+         PE_parse_boot_argn("offline-legacy-cpu-present",&cpuPresent,sizeof(cpuPresent));
+-        if(!(retire==1 || cpuPresent==1 || force))return false;
++        return (retire==1 || cpuPresent==1 || force);
++    }
++    bool retireSwap(const OriginalLegacySwapRequest *request,bool force,uint64_t confirmedTime=0) {
++        if(!retirementEnabled(force))return false;
+         if(!activateOnlyPendingSwap(request))return false;
+         scanReturnRetired(request);
+         stat(11);note(6,-1,request);
+@@ -1791,7 +1817,13 @@ public:
+     void finishTransfer(const OriginalLegacySwapRequest *request,bool force=false,uint64_t confirmedTime=0) {
+         // Only after the real copy and store barrier: select the actual pending head and let the unchanged family release it and wake
+         // waiters. This reports memory scanout completion, not a panel vblank or hardware fence.
+-        if(!retireSwap(request,force,confirmedTime))return;
++        if(!retireSwap(request,force,confirmedTime)) {
++            if(!retirementEnabled(force))return;
++            removeValidated(request); transferred=false; timedKickDeferred=false;
++            const OriginalLegacySwapRequest *head=pendingSwapRequest();
++            if(head && head!=request)kickSwapQueue();
++            return;
++        }
+         // The unchanged family has retired this generation and released its current reference. Permit the next independently validated
+         // single pending frame. Keep the latch set while completion can reenter this method, and whenever retirement remains disabled.
+         transferred=false;
+@@ -1816,7 +1848,9 @@ public:
          snapshotPin.cancelPendingWork();
          fenceFor=nullptr;fenceTarget=0;fenceSince=0;fenceCaptured=false;fenceSlow=false;traceGpuComplete=false;
          for(unsigned i=0;i<8;++i){validated[i]=nullptr;validatedAt[i]=0;validatedAtMach[i]=0;traceRequestIds[i]=0;}
@@ -248,7 +370,7 @@ index a26472a..cfc6540 100644
  #if defined(NATIVE_LEGACY_MACOS) && NATIVE_LEGACY_MACOS
          // macOS names this slot are_timings_enabled: disp_has_no_clients_gated reprograms the display with a dummy swap when it is
          // true. The virtual-machine display answers false, as a display with no timing generator does.
-@@ -2043,9 +2056,9 @@ public:
+@@ -2043,9 +2077,9 @@ public:
      // with *mask=0 (*flags=0 -> classic OSAsyncReference64 transport). Gate with legacy-frame-info=0/1.
      IOReturn supportedFrameInfo(uint32_t index,uint32_t *count,char *key,uint32_t *mask) override {
          native_legacy_c2_stats[0]=native_legacy_c2_stats[0]+1;
@@ -259,7 +381,7 @@ index a26472a..cfc6540 100644
          if(!legacyFrameInfoEnabled())return kIOReturnUnsupported;
          static const char kKeys[3][24] __attribute__((section("__DATA_CONST,__const")))={
              "Presentation_time",
-@@ -2057,7 +2070,9 @@ public:
+@@ -2057,7 +2091,9 @@ public:
          memcpy(key,kKeys[index],sizeof(kKeys[index]));
          return kIOReturnSuccess;
  #else
@@ -270,7 +392,7 @@ index a26472a..cfc6540 100644
          return kIOReturnUnsupported;
  #endif
      }
-@@ -2075,14 +2090,24 @@ public:
+@@ -2075,14 +2111,24 @@ public:
             !video.v_width || !video.v_height || video.v_depth!=32 || video.v_rotate ||
             video.v_width>16384 || video.v_height>16384 || video.v_rowBytes<video.v_width*4 ||
             video.v_rowBytes>UINT64_MAX/video.v_height)return false;
@@ -298,6 +420,15 @@ index a26472a..cfc6540 100644
              if(valid) {
                  OSSafeReleaseNULL(bootMapping);bootMapping=mapping;mapping=nullptr;primary=video.v_display==1;
                  valid=native_legacy_gop_mapping_observed(this,bootMapping,width,height);
+@@ -2284,7 +2330,7 @@ public:
+     // Family slots whose IOMobileFramebufferLegacy code answers kIOReturnUnsupported and that macOS's display clients call to bring
+     // the display up, implemented as the virtual-machine display does. The mode is the one color and timing element published
+     // above; the active size stays the GOP mode the backend scans out.
+-    uint32_t colorRemapMode=6;   // what the family's get_color_remap_mode answers before any change
++    uint32_t colorRemapMode=0;   // what the family's get_color_remap_mode answers before any change
+     IOReturn setDigitalOutMode(uint32_t colorID,uint32_t timingID) override {
+         if(colorID!=kDisplayColorID || timingID!=kDisplayTimingID)return kIOReturnBadArgument;
+         uint32_t width=0,height=0;getDisplayDimensions(&width,&height);
 diff --git a/NativeLegacyRequest.h b/NativeLegacyRequest.h
 index c5a1e1b..d5ef0a1 100644
 --- a/NativeLegacyRequest.h

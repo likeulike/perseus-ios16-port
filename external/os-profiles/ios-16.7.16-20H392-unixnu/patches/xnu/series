@@ -49,3 +49,5 @@ perseus-hfs-rename-swap.patch
 perseus-gui-trace.patch
 perseus-iouc-trace.patch
 perseus-dataprotect.patch
+perseus-bindfs-widgets.patch
+perseus-clean-shutdown.patch
