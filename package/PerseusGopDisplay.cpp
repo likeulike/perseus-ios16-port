@@ -67,6 +67,12 @@ extern char g_perseus_gpu_prob[160];
 extern volatile uint32_t g_perseus_gpu_prob_cnt;
 extern char g_perseus_cpuclk_diag[96];
 extern char g_perseus_exit_diag[96] __attribute__((weak_import));
+extern "C" char g_perseus_abrt_diag[96] __attribute__((weak_import));
+extern "C" char g_perseus_abrt_diag2[96] __attribute__((weak_import));
+extern "C" volatile int native_gpu_addon3_stage __attribute__((weak_import));
+extern "C" volatile int native_gpu_addon3_status __attribute__((weak_import));
+extern "C" volatile int native_gpu_addon_files __attribute__((weak_import));
+extern "C" volatile int native_gpu_addon_failed __attribute__((weak_import));
 void perseus_adreno_debug_snapshot(uint64_t *seqOut, uint32_t *doneOut, uint32_t *rptrOut, uint32_t *wptrOut,
                                    uint32_t *rbbmOut, uint32_t *smmuOut, uint32_t *cpFaultOut) __attribute__((weak_import));
 extern volatile uint32_t armcpu_smp_requested, armcpu_smp_running, armcpu_cpu_init_completed;
@@ -255,10 +261,17 @@ extern "C" void perseus_dpu_wait_latch(void) {
     }
 }
 
+static void hudBlitTarget(volatile uint32_t *fb);
+
 extern "C" void perseus_dpu_flip(uint32_t fbIdx) {
     if (!gDpuDblBufReady || !gMdpBase || fbIdx > 1u) return;
     perseus_dpu_wait_latch();
     if (!gDpuDblBufReady) return;
+    if (gHudPinned && gOverlayFb) {
+        volatile uint32_t *dst = (fbIdx == 1u && gOverlayFb1) ? gOverlayFb1 : gOverlayFb;
+        hudBlitTarget(dst);
+        __asm__ volatile("dsb sy" ::: "memory");
+    }
     uint32_t targetPhys = (uint32_t)(kFb0Phys + (uint64_t)fbIdx * gFbStrideBytes);
     dpuWr(0x5014u, targetPhys);
     dpuWr(0x2018u, kDpuFlushMask);
@@ -476,8 +489,10 @@ extern "C" void perseus_diag_draw_overlay(const char *reason) {
     snprintf(gHudLines[10], 96, "BB %.85s", bbTh[0]);
     snprintf(gHudLines[11], 96, "BB %.85s", bbTh[1]);
     snprintf(gHudLines[12], 96, "SB %.85s", sbTh[0]);
-    snprintf(gHudLines[13], 96, "%s %.85s", apTh[0][0] ? "AP" : "SB", apTh[0][0] ? apTh[0] : sbTh[1]);
-    snprintf(gHudLines[14], 96, "%s %.85s", apTh[1][0] ? "AP" : "SB", apTh[1][0] ? apTh[1] : sbTh[2]);
+    if (&g_perseus_abrt_diag && g_perseus_abrt_diag[0]) snprintf(gHudLines[13], 96, "%.88s", g_perseus_abrt_diag);
+    else snprintf(gHudLines[13], 96, "%s %.85s", apTh[0][0] ? "AP" : "SB", apTh[0][0] ? apTh[0] : sbTh[1]);
+    if (&g_perseus_abrt_diag2 && g_perseus_abrt_diag2[0]) snprintf(gHudLines[14], 96, "%.88s", g_perseus_abrt_diag2);
+    else snprintf(gHudLines[14], 96, "%s %.85s", apTh[1][0] ? "AP" : "SB", apTh[1][0] ? apTh[1] : sbTh[2]);
     snprintf(gHudLines[15], 96, "CLK %.84s", g_perseus_cpuclk_diag);
     snprintf(gHudLines[16], 96, "CPU SMP=%u/%u %.72s",
              (unsigned)armcpu_smp_running, (unsigned)armcpu_smp_requested,
@@ -508,7 +523,8 @@ extern "C" void perseus_diag_draw_overlay(const char *reason) {
     {
         char topBuf[88] = {};
         perseus_sample_top_procs(topBuf, sizeof(topBuf));
-        snprintf(gHudLines[22], 96, "TOP: %.84s", topBuf);
+        int wpStg=(&native_gpu_addon3_stage)?native_gpu_addon3_stage:-9, wpSt=(&native_gpu_addon3_status)?native_gpu_addon3_status:-9, wpF=(&native_gpu_addon_files)?native_gpu_addon_files:-9, wpFl=(&native_gpu_addon_failed)?native_gpu_addon_failed:-9;
+        snprintf(gHudLines[22], 96, "TOP: %.56s WP=%d/%d F=%d/%d", topBuf, wpStg, wpSt, wpF, wpFl);
     }
     static bool sSmmuProbed = false;
     static char sSmmuTag[48] = "";

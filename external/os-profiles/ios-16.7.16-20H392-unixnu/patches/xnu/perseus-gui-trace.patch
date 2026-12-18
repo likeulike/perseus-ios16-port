@@ -49,11 +49,15 @@
  void
  proc_prepareexit(proc_t p, int rv, boolean_t perf_notify)
  {
-@@ -1845,6 +1887,43 @@ proc_prepareexit(proc_t p, int rv, boolean_t perf_notify)
+@@ -1845,6 +1887,47 @@ proc_prepareexit(proc_t p, int rv, boolean_t perf_notify)
  	int kr = 0;
  	int create_corpse = FALSE;
  
 +	if (p->p_comm[0] != '\0' && rv != 0) {
++		extern void perseus_capture_abrt_bt(const char *comm) __attribute__((weak_import));
++		if (WIFSIGNALED(rv) && strncmp(p->p_comm, "AegirPoster", 11) == 0 && perseus_capture_abrt_bt) {
++			perseus_capture_abrt_bt(p->p_comm);
++		}
 +		static struct { char name[17]; int rv; uint64_t code; int cnt; } seen[32];
 +		static int nseen = 0;
 +		os_reason_t er = p->p_exit_reason;

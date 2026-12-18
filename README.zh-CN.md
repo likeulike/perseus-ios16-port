@@ -13,18 +13,20 @@
 | 子系统 | 源码位置 | 状态与说明 |
 | --- | --- | --- |
 | **UEFI 与内存映射** | `external/uefi-perseus/`, `external/patches/uefi-perseus.patch` | **实机已验证** — 引导 UniXNU / DarwinBoot，物理 GOP `1080×2340`（逻辑画布 `1125×2436 @3x`），已解锁 **7.5 GiB 可用内存**（`0x1e0000000`），保留原厂 TZ/PIL/Modem `no-map` 保留区 |
-| **XNU 内核、8 核 SMP 与安全关机** | `external/os-profiles/ios-16.7.16-20H392-unixnu/` | **实机已验证** — XNU `8796.141.3`（4K 页、预链接 kext），**全 8 核 SMP + 用户态前台大核优先调度（`cpu4..7`）**（内核驱动留小核 `cpu0..3`）；修复 `watchdogd` 稳定性；**iOS 内正常安全关机**（`perseus-clean-shutdown.patch` + UFS 落盘刷写，杜绝损坏 HFS+ `Data`）；后台崩溃循环守护进程抑制（`.perseus-disabled-v4`） |
+| **XNU 内核、8 核 SMP 与安全关机** | `external/os-profiles/ios-16.7.16-20H392-unixnu/` | **实机已验证** — XNU `8796.141.3`（4K 页、预链接 kext），**全 8 核 SMP + 用户态前台大核优先调度（`cpu4..7`）**（内核驱动留小核 `cpu0..3`）；修复 `watchdogd` 稳定性；**iOS 内正常安全关机**（`perseus-clean-shutdown.patch` + UFS 落盘刷写，杜绝损坏 HFS+ `Data`）；后台崩溃循环守护进程抑制（`.perseus-disabled-v5，保留 `duetexpertd``） |
 | **系统自带应用与桌面小组件** | `perseus-early-mounts.patch`, `perseus-bindfs-widgets.patch`, `board.toml` | **实机已验证** — 已完整释放 `/private/var/staged_system_apps` 中的 **32+ 个系统自带应用**（`staged-apps=1`），并通过确定性 `bindfs` `fsid`/`vol-uuid` 与 `bindfs_vget` 实现**桌面小组件正常显示且重启持久保留** |
+| **原生 iOS 16 壁纸与壁纸画廊** | `package/PerseusAdreno630.cpp`, `.github/workflows/build-gpu-plugin.yml`, `perseus-early-mounts.patch`, `patches/xnu/perseus-gpu-addon.patch` | **实机已验证** — **3D 天文壁纸（`AegirPoster`：地球、地球细节、月球、月球细节、太阳系，含锁屏景深效果）全部原生渲染正常**（为 `*Poster*` 放开 `supportsExtendedXR10Formats` 与 XR10 描述符提升）；**精选与收藏画廊**恢复（`duetexpertd`）；`PridePoster`、`WeatherPoster`、`EmojiPoster`、`GradientPoster`、条纹与光斑均原生渲染并支持重启持久保留 |
 | **CPU/GPU 调频与温控** | `package/PerseusPMGR.cpp`, `package/PerseusAdreno630.cpp`, `native-smp-secondary.patch` | **实机已验证** — **20 Hz（50 ms）分簇真实负载调频**，覆盖 SDM845 OSM LUT 全档位（小核 `576–1766 MHz`、大核 `825–2803 MHz`）、300 ms 触摸升频、主线风格 **Adreno 630 DCVS**（3 窗口忙闲比 + 400 ms 空闲滞回，`710 ↔ 342/257 MHz`）及 `78°C / 72°C` 温控 |
-| **GPU（Adreno 630 + Metal）** | `package/PerseusAdreno630.*`, `package/PerseusAdrenoClient.cpp`, `.github/workflows/build-gpu-plugin.yml`, `patches/mesa/` | **实机已验证** — Adreno 630 内核驱动（`0x06030001`，GMU/HFI/SMMU/ZAP/IRQ、256 MiB BO 上限、**批量 VM unmap + 单次 TLB 刷新**、无锁 BO 回收）+ Turnip Vulkan + `NativeAdrenoMetal.bundle`（MSAA resolve 渲染目标保护与 `mediaserverd` 屏蔽）；桌面、**控制中心**、**多任务切后台**与应用硬件加速渲染均已流畅运行 |
-| **显示与 DPU 4.0 硬件缩放** | `package/PerseusGopDisplay.cpp`, `unixnu-GopFramebuffer.patch` | **实机已验证** — **SDM845 DPU 4.0 VIG0 QSEED3 v1.3 硬件缩放（`1125×2436 → 1080×2340`）** + TE 锁存双缓冲流水线翻页（`FB0`/`FB1`，`0x00C00000` 步幅），**7 帧锁屏平滑渐暗动画**，安全 GR0 SMMU 几何探测，内置状态 HUD（同时按 `音量+ & 音量-`） |
+| **GPU（Adreno 630 + Metal）** | `package/PerseusAdreno630.*`, `package/PerseusAdrenoClient.cpp`, `.github/workflows/build-gpu-plugin.yml`, `patches/mesa/` | **实机已验证** — Adreno 630 内核驱动（`0x06030001`，GMU/HFI/SMMU/ZAP/IRQ、`32 × 256 MiB` 客户端 IOVA 槽位与 `backboardd` 2 GiB 专槽、**批量 VM unmap + 单次 TLB 刷新**、无锁 BO 回收）+ Turnip Vulkan + `NativeAdrenoMetal.bundle`（MSAA resolve 渲染目标保护与 `mediaserverd` 屏蔽）；桌面、**控制中心**、**多任务切后台**与应用硬件加速渲染均已流畅运行 |
+| **显示与 DPU 4.0 硬件缩放** | `package/PerseusGopDisplay.cpp`, `unixnu-GopFramebuffer.patch` | **实机已验证** — **SDM845 DPU 4.0 VIG0 QSEED3 v1.3 硬件缩放（`1125×2436 → 1080×2340`）** + TE 锁存双缓冲流水线翻页（`FB0`/`FB1`，`0x00C00000` 步幅），**7 帧锁屏平滑渐暗动画**，**息屏全帧纯黑清屏**（消除底部 Dock 残影），以及 **60 FPS 零闪烁内置诊断 HUD**（同时按 `音量+ & 音量-`，翻页锁存前直写后缓冲并支持实时抓取 `__DATA,__crash_info`） |
 | **UFS 存储与 APFS/HFS+** | `package/PerseusUfs.cpp` | **实机已验证** — SDM845 UFS 三窗口驱动（`0–6G` OS、`6–10G` SystemOS 联合挂载、`10–12G` 可写 HFS+ Data 挂载于 `/private/var`），支持写缓存状态上报与关机同步刷盘 |
 | **触摸屏** | `package/PerseusTouch.cpp`, `package/PerseusTouchHID.cpp` | **实机已验证** — `TLMM_NORTH` GPIO 模拟 I2C（`31`=IRQ、`32`=RST、`33`=SDA、`34`=SCL）驱动 STMicro FTM5（`@ 0x49`）/ FocalTech（`@ 0x38`），适配 20H392 `IOHIDDevice` ABI |
 | **实体按键** | `package/PerseusButtons.cpp` | **实机已验证** — 只读 SPMI v5 监听（`0x0e600000`）轮询 PM8998 PON（电源、音量下）+ GPIO 6（音量上），映射为 iOS HID Consumer 报告 |
 
 ### 正在推进中的工作
 
-- 壁纸显示修复（默认 HEIC 壁纸 / `AegirPoster` 兼容性）
+- **电池电量计与充电管理**（SPMI v5 直读 PMI8998 FG Gen3 + SMB2 接入 `IOPMPowerSource` / `AppleHDQGasGaugeControl`）
+- 含 HEIC 资源的收藏壁纸卡片（`7400.WWDC_2022` / `7420.Clownfish`）
 - DPU 零拷贝直出（`dpu-scanout=2`）与硬件 VBlank 中断
 - 精简 `kernel_args` 启动参数余量（`BOOT_LINE_LENGTH = 608`）
 - 无线连接与音频等外设支持（Wi-Fi、蓝牙、音频）
@@ -45,3 +47,4 @@
 - `patches/`、`configs/`、`dts/`、`board.toml`、`feeds.toml`：Mesa Turnip 与 XNU 补丁及 `perseus` 板级配置。
 - `scripts/`、`.github/workflows/build-gpu-plugin.yml`：工作区初始化、ABI/ADT/bootimg/userdata 构建脚本与 GPU 插件 CI 工作流。
 - `external/`、`tools/boot-perseus.ps1`：外部仓库配套补丁与 Windows Fastboot/ADB 引导辅助脚本。
+

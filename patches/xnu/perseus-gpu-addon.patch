@@ -2,7 +2,7 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
 index 598388f..7504642 100644
 --- a/bsd/kern/kern_exec.c
 +++ b/bsd/kern/kern_exec.c
-@@ -7194,6 +7194,305 @@ perseus_early_mounts(proc_t p, user_addr_t scratch)
+@@ -7194,6 +7194,317 @@ perseus_early_mounts(proc_t p, user_addr_t scratch)
  	dyld_flags |= UINT64_C(8);
  	printf("perseus: dyld_flags=0x%llx\n", (unsigned long long)dyld_flags);
  }
@@ -13,6 +13,12 @@ index 598388f..7504642 100644
 +volatile int native_gpu_addon_status = -1;
 +volatile int native_gpu_addon2_stage = 0;
 +volatile int native_gpu_addon2_status = -1;
++volatile int native_gpu_addon3_stage = 0;
++volatile int native_gpu_addon3_status = -1;
++volatile int native_gpu_addon4_stage = 0;
++volatile int native_gpu_addon4_status = -1;
++volatile int native_gpu_addon5_stage = 0;
++volatile int native_gpu_addon5_status = -1;
 +volatile int native_gpu_addon_files = -1;
 +volatile int native_gpu_addon_written = 0;
 +volatile int native_gpu_addon_same = 0;
@@ -300,6 +306,12 @@ index 598388f..7504642 100644
 +	native_gpu_addon_mount(p, scratch, 0x600, daemons_source, sizeof(daemons_source), daemons_point, sizeof(daemons_point),
 +	    "/System/Library/LaunchDaemons/com.apple.SpringBoard.plist",
 +	    "/System/Library/LaunchDaemons/org.blu-sharky.adrenoprobed.plist", &native_gpu_addon2_stage, &native_gpu_addon2_status);
++	static const char wp_src[] = "/private/var/ngpu/wwdc22",
++	    wp_pt[] = "/Library/Wallpaper/Collections/iOS_16~iphone.wallpaperCollection/Wallpapers/7400.WWDC_2022-375w-812h@3x~iphone.wallpaper";
++	native_gpu_addon_mount(p, scratch, 0x800, wp_src, sizeof(wp_src), wp_pt, sizeof(wp_pt),
++	    "/Library/Wallpaper/Collections/iOS_16~iphone.wallpaperCollection/Wallpapers/7400.WWDC_2022-375w-812h@3x~iphone.wallpaper/Wallpaper.plist",
++	    "/Library/Wallpaper/Collections/iOS_16~iphone.wallpaperCollection/Wallpapers/7400.WWDC_2022-375w-812h@3x~iphone.wallpaper/7400.WWDC_2022_Background-375w-812h@3x~iphone.ca/Head.png",
++	    &native_gpu_addon3_stage, &native_gpu_addon3_status);
 +	printf("perseus: gpu-addon files=%d wr=%d eq=%d fail=%d err=%d ext=%d/%d dmn=%d/%d\n",
 +	    native_gpu_addon_files, native_gpu_addon_written, native_gpu_addon_same, native_gpu_addon_failed,
 +	    native_gpu_addon_error, native_gpu_addon_stage, native_gpu_addon_status,
@@ -308,7 +320,7 @@ index 598388f..7504642 100644
  
  void
  load_init_program(proc_t p)
-@@ -7209,6 +7508,7 @@ load_init_program(proc_t p)
+@@ -7209,6 +7532,7 @@ load_init_program(proc_t p)
  	(void) memorystatus_init_at_boot_snapshot();
  #endif /* CONFIG_MEMORYSTATUS */
  	perseus_early_mounts(p, (user_addr_t)scratch_addr);

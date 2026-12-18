@@ -67,6 +67,24 @@ def main():
             ], check=True)
         trust_json = next(art.rglob('trust.json'))
         gpu_addon = next(art.rglob('gpu-addon.bin'))
+        wp_dir = PERSEUS / 'build/wallpaper-overlay'
+        if wp_dir.is_dir():
+            import struct, zlib
+            raw = gpu_addon.read_bytes()
+            assert raw[:8] == b'NGPUADD2'
+            cnt, pad0, _ = struct.unpack('<IIQ', raw[8:24])
+            body, extra = bytearray(raw[24:]), 0
+            for wf in sorted(wp_dir.rglob('*')):
+                if not wf.is_file(): continue
+                rel = wf.relative_to(wp_dir).as_posix().encode('utf-8') + b'\0'
+                d = wf.read_bytes(); c = zlib.compress(d, 6)
+                body += struct.pack('<IIQQ', len(rel), 0o644, len(d), len(c))
+                body += rel + bytes(-len(rel) % 8) + c + bytes(-len(c) % 8)
+                extra += 1
+            if extra:
+                out_a = art / 'gpu-addon-wallpaper.bin'
+                out_a.write_bytes(b'NGPUADD2' + struct.pack('<IIQ', cnt + extra, 0, 24 + len(body)) + bytes(body))
+                gpu_addon = out_a
         trust = json.loads(trust_json.read_text())
         hashes = [trust['cdhash'], trust['daemon_cdhash'], trust['turnip_cdhash']]
         merged_tc = art / '20H392-owner-gpu.trustcache'
@@ -100,3 +118,4 @@ def main():
 
 if __name__ == '__main__':
     main()
+

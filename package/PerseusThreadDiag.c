@@ -197,3 +197,44 @@ int32_t perseus_find_proc_by_name(const char *name) {
     proc_iterate(1U | 4U, find_name_cb, &ctx, NULL, NULL);
     return ctx.pid;
 }
+
+char g_perseus_abrt_diag[96] = "";
+char g_perseus_abrt_diag2[96] = "";
+
+void perseus_capture_abrt_bt(const char *comm) {
+    thread_t th = current_thread();
+    if (!th || !th->machine.upcb || !is_saved_state64(th->machine.upcb)) return;
+    const struct arm_saved_state64 *s = const_saved_state64(th->machine.upcb);
+    uint64_t pc = s->pc & 0x7fffffffffULL;
+    uint64_t slide = (pc > 0x1c2617198ULL && ((pc - 0x1c2617198ULL) & 0xfffULL) == 0)
+                   ? (pc - 0x1c2617198ULL) : 0ULL;
+    static const uint64_t ci_vas[3] = { 0x1dcdd68a8ULL, 0x1dcd6a3a8ULL, 0x1dee72e20ULL };
+    static const char *ci_tag[3] = { "CF", "FN", "CX" };
+    char raw[180] = {0};
+    int got = 0;
+    if (slide) {
+        for (int k = 0; k < 3; k++) {
+            uint64_t ci[4] = {0};
+            if (copyin((user_addr_t)(ci_vas[k] + slide), ci, sizeof(ci)) != 0) continue;
+            uint64_t mp = ci[1] & 0x7fffffffffULL;
+            if (ci[0] == 5 && mp >= 0x100000000ULL) {
+                char buf[172] = {0};
+                if (copyin((user_addr_t)mp, buf, sizeof(buf) - 1) == 0 && buf[0]) {
+                    for (int j = 0; j < (int)sizeof(buf) - 1 && buf[j]; j++) {
+                        if (buf[j] == '\n' || buf[j] == '\r' || buf[j] == '\t') buf[j] = ' ';
+                    }
+                    snprintf(raw, sizeof(raw), "%s:%s", ci_tag[k], buf);
+                    got = 1;
+                    break;
+                }
+            }
+        }
+    }
+    if (got) {
+        snprintf(g_perseus_abrt_diag, sizeof(g_perseus_abrt_diag), "%.86s", raw);
+        snprintf(g_perseus_abrt_diag2, sizeof(g_perseus_abrt_diag2), "%.86s", strlen(raw) > 86 ? raw + 86 : "");
+    } else {
+        snprintf(g_perseus_abrt_diag, sizeof(g_perseus_abrt_diag), "CI:none pc=%llx sl=%llx",
+                 (unsigned long long)pc, (unsigned long long)slide);
+    }
+}
