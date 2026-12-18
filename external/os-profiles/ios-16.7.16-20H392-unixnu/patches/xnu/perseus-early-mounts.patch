@@ -1,6 +1,6 @@
 --- a/bsd/kern/kern_exec.c
 +++ b/bsd/kern/kern_exec.c
-@@ -6870,6 +6870,770 @@
+@@ -6870,6 +6870,769 @@
   * 3		2		NA		/usr/appleinternal/sbin/launchd.development
   * 4		3		1		/sbin/launchd
   */
@@ -421,7 +421,7 @@
 +
 +
 +static void perseus_write_disabled_plist(proc_t p, user_addr_t s, const char *plist_xml) {
-+	static const char mk[] = "/private/var/db/.perseus-disabled-v4";
++	static const char mk[] = "/private/var/db/.perseus-disabled-v5";
 +	static const char u2[] = "/private/var/db/com.apple.xpc.launchd/disabled.migrated";
 +	int32_t rv = 0;
 +	if (copyout(mk, s, sizeof(mk))) return;
@@ -641,7 +641,6 @@
 +				    "<key>com.apple.siriinferenced</key><true/>"
 +				    "<key>com.apple.siriknowledged</key><true/>"
 +				    "<key>com.apple.siriactionsd</key><true/>"
-+				    "<key>com.apple.duetexpertd</key><true/>"
 +				    "<key>com.apple.modelcatalogd</key><true/>"
 +				    "<key>com.apple.cameracaptured</key><true/>"
 +				    "<key>com.apple.mediaserverd</key><true/>"

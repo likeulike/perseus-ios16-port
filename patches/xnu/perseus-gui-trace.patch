@@ -49,7 +49,7 @@
  void
  proc_prepareexit(proc_t p, int rv, boolean_t perf_notify)
  {
-@@ -1845,6 +1887,40 @@ proc_prepareexit(proc_t p, int rv, boolean_t perf_notify)
+@@ -1845,6 +1887,43 @@ proc_prepareexit(proc_t p, int rv, boolean_t perf_notify)
  	int kr = 0;
  	int create_corpse = FALSE;
  
@@ -74,10 +74,13 @@
 +		}
 +		{
 +			uint32_t tot = os_atomic_inc(&g_perseus_exit_total, relaxed);
++			char *edesc = er ? exit_reason_get_string_desc(er) : NULL;
 +			snprintf(g_perseus_exit_diag, sizeof(g_perseus_exit_diag),
-+			    "#%u %s(rv=%x,sig=%d,c=%llx) x%d",
-+			    tot, p->p_comm, rv, WIFSIGNALED(rv) ? WTERMSIG(rv) : 0,
-+			    (unsigned long long)code, idx >= 0 ? seen[idx].cnt + 1 : 1);
++			    "#%u %s(s=%d,n=%u,c=%llx)x%d %.34s",
++			    tot, p->p_comm, WIFSIGNALED(rv) ? WTERMSIG(rv) : 0,
++			    er ? er->osr_namespace : 0,
++			    (unsigned long long)code, idx >= 0 ? seen[idx].cnt + 1 : 1,
++			    edesc ? edesc : "");
 +		}
 +		if (idx >= 0 && (++seen[idx].cnt <= 2 || (seen[idx].cnt % 50) == 0)) {
 +			char *desc = er ? exit_reason_get_string_desc(er) : NULL;

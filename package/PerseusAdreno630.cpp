@@ -223,8 +223,8 @@ constexpr uint64_t kVaClientSize     = 0x280000000ULL; // 10 GiB across L1[2]..L
 constexpr uint64_t kVaServerStart    = 0x80200000ULL;
 constexpr uint64_t kVaServerSize     = 0x80000000ULL;  // 2 GiB (backboardd)
 constexpr uint64_t kVaOtherBase      = 0x100200000ULL;
-constexpr uint64_t kVaOtherStride    = 0x20000000ULL;  // 512 MiB per non-compositor process
-constexpr uint32_t kNumWindowSlots   = 17u;            // Slot 0 = backboardd (2 GiB), Slots 1..16 = 16x 512 MiB
+constexpr uint64_t kVaOtherStride    = 0x10000000ULL;  // 256 MiB per non-compositor process
+constexpr uint32_t kNumWindowSlots   = 33u;            // Slot 0 = backboardd (2 GiB), Slots 1..32 = 32x 256 MiB
 constexpr uint32_t kMaxClientL1      = 14u;            // L1[2]..L1[15] (14 GiB capacity)
 
 // CP registers (dword indexes)

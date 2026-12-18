@@ -263,6 +263,29 @@ jobs:
                   ('  NSString *why=[NSString stringWithFormat:@"%@ | frag %@ linked %lu stitched %u/%u compiler %s",lastError(),d.fragmentFunction.name,',
                    '  MTLRenderPipelineColorAttachmentDescriptor *c0=d.colorAttachments[0];\n'
                    '  NSString *why=[NSString stringWithFormat:@"c0=f%lu%s %@ | frag %@ linked %lu stitched %u/%u compiler %s",(unsigned long)c0.pixelFormat,c0.blendingEnabled?"b":"",lastError(),d.fragmentFunction.name,'),
+                  (' if(isPvrtc(format))format=(MTLPixelFormat)pvrtcCarrier(format);\n'
+                   ' return [self view:nmb_texture_new_view(_handle,format,0,nullptr,nullptr,true)];',
+                   ' if(isPvrtc(format))format=(MTLPixelFormat)pvrtcCarrier(format);\n'
+                   ' if(isXr10Format(format))format=(MTLPixelFormat)mapXr10Format(format);\n'
+                   ' return [self view:nmb_texture_new_view(_handle,format,0,nullptr,nullptr,true)];'),
+                  (' if(isPvrtc(format))format=(MTLPixelFormat)pvrtcCarrier(format);\n'
+                   ' NBTexture *v=(NBTexture *)[self view:nmb_texture_new_view(_handle,format,type,l,s,false)];',
+                   ' if(isPvrtc(format))format=(MTLPixelFormat)pvrtcCarrier(format);\n'
+                   ' if(isXr10Format(format))format=(MTLPixelFormat)mapXr10Format(format);\n'
+                   ' NBTexture *v=(NBTexture *)[self view:nmb_texture_new_view(_handle,format,type,l,s,false)];'),
+                  (' if(isPvrtc(format))format=(MTLPixelFormat)pvrtcCarrier(format);\n'
+                   ' NBTexture *v=(NBTexture *)[self view:nmb_texture_new_view_swizzle(_handle,format,type,l,r,packedSwizzle(swizzle))];',
+                   ' if(isPvrtc(format))format=(MTLPixelFormat)pvrtcCarrier(format);\n'
+                   ' if(isXr10Format(format))format=(MTLPixelFormat)mapXr10Format(format);\n'
+                   ' NBTexture *v=(NBTexture *)[self view:nmb_texture_new_view_swizzle(_handle,format,type,l,r,packedSwizzle(swizzle))];'),
+                  ('- (id<MTLTexture>)newLinearTextureWithDescriptor:(MTLTextureDescriptor *)d offset:(NSUInteger)offset bytesPerRow:(NSUInteger)row bytesPerImage:(NSUInteger)image {\n'
+                   ' NmbTextureDescriptor descriptor;if(!textureDescriptor(d,&descriptor))return nil;',
+                   '- (id<MTLTexture>)newLinearTextureWithDescriptor:(MTLTextureDescriptor *)d offset:(NSUInteger)offset bytesPerRow:(NSUInteger)row bytesPerImage:(NSUInteger)image {\n'
+                   ' NmbTextureDescriptor descriptor;if(!textureDescriptor(d,&descriptor))return nil;\n'
+                   ' promoteXr10Texture(&descriptor);'),
+                  (' const uint64_t row=nmb_device_linear_bytes_per_row(gDevice,d.pixelFormat,d.width);',
+                   ' const uint64_t pf=isXr10Format((uint64_t)d.pixelFormat)?mapXr10Format((uint64_t)d.pixelFormat):(uint64_t)d.pixelFormat;\n'
+                   ' const uint64_t row=nmb_device_linear_bytes_per_row(gDevice,pf,d.width);'),
                   ('   if(native_bridge_metal_problem_hook)native_bridge_metal_problem_hook(gFirstProblem);',
                    '   if(native_bridge_metal_problem_hook)native_bridge_metal_problem_hook(what.UTF8String?:gFirstProblem);'),
               ],

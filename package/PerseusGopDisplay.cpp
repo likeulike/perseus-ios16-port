@@ -361,9 +361,13 @@ extern "C" void perseus_dpu_fade_out(void) {
 extern "C" void perseus_dpu_blank_now(void) {
     if (!hudEnsureFb() || !gOverlayFb) return;
     uint32_t w = gOverlayW, h = gOverlayH, sw = gOverlayStrideW;
-    for (uint32_t y = 0; y < h; ++y) {
-        volatile uint32_t *row = gOverlayFb + (size_t)y * sw;
-        for (uint32_t x = 0; x < w; ++x) row[x] = 0xff000000u;
+    volatile uint32_t *fbs[2] = { gOverlayFb, gDpuDblBufReady ? gOverlayFb1 : nullptr };
+    for (int i = 0; i < 2; ++i) {
+        if (!fbs[i]) continue;
+        for (uint32_t y = 0; y < h; ++y) {
+            volatile uint32_t *row = fbs[i] + (size_t)y * sw;
+            for (uint32_t x = 0; x < w; ++x) row[x] = 0xff000000u;
+        }
     }
     __asm__ volatile("dsb sy" ::: "memory");
     if (gDpuDblBufReady && gMdpBase) perseus_dpu_flip(0u);
